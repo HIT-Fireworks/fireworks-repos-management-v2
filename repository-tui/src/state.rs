@@ -4155,12 +4155,52 @@ fn registry_dynamic_tree(preview: &RepositorySyncPreview) -> Result<BTreeMap<Str
         .map(|(key, value)| (key, value.into_owned())).collect())
 }
 
+// A manager inventory contains file locations and frozen heads. The public
+// registry indexes repositories, not files. Derive its routes from the current
+// bindings so a later split or merge cannot republish yesterday's owners.
+fn public_repository_routes(preview: &RepositorySyncPreview) -> Result<Value> {
+    let inventory = &preview.routes;
+    let repos = repositories(&preview.topology)?;
+    let mut out = BTreeMap::new();
+    let mut insert = |kind: &str, key: &str, repo: &str| -> Result<()> {
+        let target = repos.get(repo).context("Registry 路由缺少目标仓库")?;
+        if key.is_empty() { bail!("Registry 路由缺少标识"); }
+        let route = json!({"kind":kind, "route_key":key, "repo_id":repo,
+            "physical_repository_id":target.get("physical_repository_id")});
+        let entry = out.entry((kind.to_owned(), key.to_owned())).or_insert_with(|| route.clone());
+        if *entry != route { bail!("Registry 路由 {kind}/{key} 有多个目标"); }
+        Ok(())
+    };
+    for row in array_at(inventory, "course_code_routes")? {
+        insert("curriculum-course", string_field(row, "course_code"), string_field(row, "repo_id"))?;
+    }
+    for file in array_at(inventory, "files")? {
+        if string_field(file, "route_kind") == "special-topic" {
+            for key in string_array(file, "route_keys") {
+                insert("special-topic", &key, string_field(file, "repo_id"))?;
+            }
+        }
+    }
+    for row in inventory.get("repository_routes").and_then(Value::as_array).into_iter().flatten() {
+        let kind = string_field(row, "kind");
+        if matches!(kind, "plan-record" | "infrastructure") {
+            insert(kind, string_field(row, "route_key"), string_field(row, "repo_id"))?;
+        }
+    }
+    let mut result = json!({"schema_version":inventory["schema_version"],
+        "generation":inventory["generation"], "repository_routes":out.into_values().collect::<Vec<_>>()});
+    if let Some(identity) = inventory.get("source_plan_identity_sha256") {
+        result["source_plan_identity_sha256"] = identity.clone();
+    }
+    Ok(result)
+}
+
 fn registry_dynamic_tree_refs(preview: &RepositorySyncPreview) -> Result<BTreeMap<String, std::borrow::Cow<'_, Value>>> {
     use std::borrow::Cow;
     let mut files = BTreeMap::new();
     files.insert("repository-manifest.json".to_string(), Cow::Borrowed(&preview.manifest));
     files.insert("repository-topology.v4.json".to_string(), Cow::Borrowed(&preview.topology));
-    files.insert("repository-file-routes.v4.json".to_string(), Cow::Borrowed(&preview.routes));
+    files.insert("repository-file-routes.v4.json".to_string(), Cow::Owned(public_repository_routes(preview)?));
     for (field, label) in [
         ("curriculum_plans", "培养方案"),
         ("curriculum_records", "课程记录"),
