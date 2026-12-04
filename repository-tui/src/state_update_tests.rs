@@ -130,7 +130,7 @@ fn changes_restore_assign_apply_and_repeat_without_losing_history_or_files() {
             },
         )
         .unwrap();
-    let preview = restarted
+    let mut preview = restarted
         .materialize_curriculum_update(&mut resumed)
         .unwrap();
     assert_eq!(original_disk, manager.disk_workspace_identity().unwrap());
@@ -189,6 +189,7 @@ fn changes_restore_assign_apply_and_repeat_without_losing_history_or_files() {
         .unwrap()
         .iter()
         .any(|r| r["course_code"] == "NEW2" && r["has_material"] == false));
+    classification_control::approve_fixture(&mut preview);
     restarted.apply_repository_sync_preview(&preview).unwrap();
     assert!(restarted.curriculum_reviews().unwrap().is_empty());
     assert!(restarted.resume_curriculum_review(&path).is_err());

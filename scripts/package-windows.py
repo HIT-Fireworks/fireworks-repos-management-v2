@@ -11,14 +11,23 @@ registry = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(registry)
 
 
-def package(executable, destination):
-    registry.validate(ROOT)
-    files = {ROOT / '启动薪火仓库管理.cmd': '启动薪火仓库管理.cmd', executable: '薪火仓库管理.exe'}
-    for path in registry.locations(ROOT):
+def package(executable, destination, root=ROOT):
+    registry.validate(root)
+    files = {root / '启动薪火仓库管理.cmd': '启动薪火仓库管理.cmd', executable: '薪火仓库管理.exe'}
+    locations = registry.locations(root)
+    manifest = registry.Store(locations[0]).object()
+    if 'classification' in manifest:
+        locations.extend(root / path for path in (
+            'classification-drift-report.json',
+            'config/classification-taxonomy.v1.json',
+            'config/plan-classification-rules.v1.json',
+            'config/classification-overrides.v1.json',
+        ))
+    for path in locations:
         store = registry.Store(path)
         store.verify()
         for dependency in store.dependencies:
-            files[dependency] = dependency.relative_to(ROOT).as_posix()
+            files[dependency] = dependency.relative_to(root).as_posix()
     destination.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(destination, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
         for path, relative in files.items():

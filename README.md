@@ -29,7 +29,7 @@
 5. 审阅课程新增、移出、教学字段及方案要求的变化，逐条选择“接受教务变化”或“保留当前数据”。按 `V` 查看新旧字段，按 `A` 全部接受，按 `R` 全部保留；
 6. 审阅决定自动保存在本机，可从“查看任务记录”恢复，无需重新登录。每个接受的新增课程代码都需要明确选择现有资料库或新建独立课程资料库；
 7. 查看本地仓库变更预览，再检查远端。选择和预览不会立即创建仓库或修改生产数据；
-8. 最终确认后依次同步 Registry、管理远端仓库、验证远端，再原子切换本地三份状态文件。
+8. 后台 Registry 分类完成并通过门禁后，最终确认依次同步 Registry、管理远端仓库、验证远端，再原子切换本地状态及同批分类报告/规则配置。未分类或旧摘要的预览不能发布。
 
 认证失效时，程序会识别 401/403、登录重定向、ATrust 或统一身份认证页面，并通过专用学校登录窗口受控刷新认证；仍不可用时提示重新登录，不会把登录页当成课程数据。登录时可按 `Esc` 取消并返回，后台会关闭自己启动的浏览器进程，专用浏览器数据目录仍保留在本机。
 
@@ -53,12 +53,34 @@
 - 仓库动作逐项记录，可在程序中断后恢复；
 - 新仓库先保存 GitHub 不可变 ID，再等待模板初始提交和 README 就绪；中断后依据创建凭据续接，不重复创建或自动认领未知同名仓库；
 - 更新课程 README 前核对冻结版本，写入时携带当前 SHA；连接中断后先检查远端结果，已经达到目标内容时不重复写入；
-- 远端全部验证完成后，才原子切换本地 manifest/topology/routes；
+- 远端全部验证完成后，才原子切换本地 manifest/topology/routes 与同批分类报告和规则配置；
 - split/merge 使用精确 Git blob→tree→commit，保持实际相对路径和原字节；资料使用预设中文分类，软件包和多文件文档保留必要内部结构。同路径或文件/目录冲突拒绝操作，先明确重命名、重新清点再预览；
 - 任何本地或远端漂移都会停止。
 - 每个源课程代码及已清点文件恰好去往一个目标；共享文件不能复制或跨仓拆散，显式文件选择不能违背课程归属；
 - 预览读取冻结源树，未清点文件保留或明确随迁，无法确定去向就拒绝；仓库 README、LICENSE、repository.toml、workflow 不会被空树静默删除；
 - split/merge 同步更新 descriptor、教学记录、仓库清单与课程路由，并通过同一个本地状态事务落盘，后续教务更新不恢复旧归属。
+
+## 教务分类后台交接
+
+分类规则只在 Registry 维护和运行；管理端只校验并接收已审阅产物，不另行判断身份，也不要求终端用户安装 Python。改变方案、原始记录、课程描述或课程归属后，旧分类不得沿用。旧的未分类安装包仍可浏览、审阅和导出候选，但不能同步发布教务数据。
+
+在教务预览按 Enter 时，如果本批尚无分类产物，程序会保留正式状态，导出候选到任务目录下的 `classification/<输入摘要>/`，并显示路径。维护人员将其中的 `input/` 交给 Registry 受控分类作业。已使用同版规则的候选，可把后台的完整 `candidate` 产物放入该目录的 `classified/`，然后在管理端重试；首次接入或更换规则必须显式核准规则摘要。
+
+维护人员也可使用原生命令完成交接（以下命令不发布、不修改正式三份数据）：
+
+```sh
+# --review 可重复，指向已经完成审阅及新课归属选择的任务文件；省略则导出当前状态。
+薪火仓库管理 --workspace "$M" --export-classification-input "$HANDOFF" --review "$REVIEW"
+
+# 后台输出目录包含完整 Registry 清单、同批报告、三份分类配置及五份分类器源文件。
+# SHA256 为维护人员固定的 Registry 规则摘要，不从未知产物中自动信任。
+薪火仓库管理 --workspace "$M" --classified-candidate "$CLASSIFIED" \
+  --preview "$HANDOFF/manager-preview.json" --ruleset-digest "$SHA256" --output "$PREPARED"
+```
+
+`--output` 必须是不存在的隔离目录，结果包括三份管理文件、各自引用的分片、分类报告、三份配置及 `manager-preview.json`。分类导入仅附加标准属性，不能替换已审阅事实或资料路由。需执行远端同步时，维护人员另行显式调用 `--publish-classified-preview "$PREPARED/manager-preview.json"`；该命令仍核对本地/远端冻结基线、输入/规则摘要、`candidate` 模式及 `pass` 门禁。分类通过不代替资料迁移批准；已分类状态的拆合仓同样要接收与新归属一致的 Registry 产物，不能把旧属性带入新归属。
+
+下次同步和 Windows 发行包必须一起携带 `classification-drift-report.json`、`config/classification-taxonomy.v1.json`、`config/plan-classification-rules.v1.json`、`config/classification-overrides.v1.json` 及其引用分片。缺失、摘要过期、shadow 模式或待审批结果均拒绝发布。后台产物导入及远端发布前，原生程序会从三份配置与五份分类器源文件的原始字节重算规则摘要，并核对 `classification.ruleset_files`；只改脚本或 JSON 空白也不能沿用旧批准。分类器源文件仅用于后台产物/远端完整性核验，不执行、不进入终端用户发行包。管理端不会覆盖远端已变化的规则配置；规则变更须先在 Registry 受控发布，再固定新基线重新生成候选。
 
 ## Windows 发行包
 
@@ -70,12 +92,17 @@
 请先看我.txt
 config/repository-topology.v4.json
 config/repository-file-routes.v4.json
+config/classification-taxonomy.v1.json
+config/plan-classification-rules.v1.json
+config/classification-overrides.v1.json
+classification-drift-report.json
+.fireworks-json/
 data/repository-manifest.no-collection.v4.json
 data/.fireworks-json/
 config/.fireworks-json/
 ```
 
-生产运行时是单一 Rust EXE；登录功能使用系统已安装的 Microsoft Edge 或 Google Chrome，不会读取日常浏览器配置。Python 不进入发行包。`scripts/fireworks_manager_core.py` 与 `scripts/repository_management.py` 已撤下命令行入口，函数仅供旧 fixture 的历史离线行为对照；不得导入这些函数操作当前 canonical 数据。`generate-repository-manifest.py`、`provision-repositories.py`、`validate-repository-manifest.py` 以及旧资源组配置是冻结迁移执行器/历史证据，不是当前生成、校验或生产管理入口。当前控制面仅使用上述 Rust 运行时和三份 canonical 文件（含其分片）。
+生产运行时是单一 Rust EXE；登录功能使用系统已安装的 Microsoft Edge 或 Google Chrome，不会读取日常浏览器配置。Python 不进入发行包。`scripts/fireworks_manager_core.py` 与 `scripts/repository_management.py` 已撤下命令行入口，函数仅供旧 fixture 的历史离线行为对照；不得导入这些函数操作当前 canonical 数据。`generate-repository-manifest.py`、`provision-repositories.py`、`validate-repository-manifest.py` 以及旧资源组配置是冻结迁移执行器/历史证据，不是当前生成、校验或生产管理入口。当前控制面使用上述 Rust 运行时、三份 canonical 文件及同批分类报告/规则配置（含其引用分片）。
 
 全量教务数据使用内容寻址 JSON 分片保存，程序读取时会核验每片的 SHA-256 和字节数并还原完整数据。安装包中的 `.fireworks-json` 目录如存在，必须与对应 JSON 文件一起保留；只复制三份根 JSON 会导致数据不完整。
 

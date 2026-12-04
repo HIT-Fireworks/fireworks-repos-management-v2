@@ -788,6 +788,8 @@ pub(crate) fn canonical_course(course: &Value) -> Value {
             "identity_status",
             "metadata_repo_id",
             "metadata_path",
+            "plan_traits",
+            "course_attributes",
             "fetched_at",
             "generated_at",
             "campus",
@@ -852,7 +854,7 @@ fn canonical_metadata(info: &Value) -> Value {
             object.entry("source_kind").or_insert(json!(kind));
         }
         object.remove("grade");
-        for key in ["metadata_repo_id", "metadata_path", "source_plan_file"] {
+        for key in ["metadata_repo_id", "metadata_path", "source_plan_file", "plan_traits", "course_attributes"] {
             object.remove(key);
         }
     }

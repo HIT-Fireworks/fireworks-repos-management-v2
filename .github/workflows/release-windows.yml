@@ -24,6 +24,8 @@ jobs:
         with:
           python-version: '3.12'
       - run: cargo test --locked --manifest-path repository-tui/Cargo.toml
+      - name: Validate native classified distribution
+        run: cargo run --quiet --locked --manifest-path repository-tui/Cargo.toml -- --check
       - run: cargo build --release --locked --manifest-path repository-tui/Cargo.toml
       - name: Package and verify complete snapshot
         run: python scripts/package-windows.py

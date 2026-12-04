@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "audit_sha256": "785d38d430a058bf98b04b5a25bfe9c6cd5526c8c49765a8e3b5154c4ba8806e",
+  "items": [
+    {
+      "id": "F0006",
+      "repo_id": "22AS22001",
+      "path": "教材/薪火（源：HIT外置学习资料库）-理论力学.zip",
+      "blob_sha": "33fbb5bea37ee67015f48959c70e1b2d4df33bfd",
+      "action": "source_blocker_only",
+      "note": "包内 2017 无答案版第 6 页题干变量和尺寸缺失；其他成员不能代替原题。"
+    },
+    {
+      "id": "F0076",
+      "repo_id": "22AS31701",
+      "path": "笔记/激光原理与技术/〔22PH31007〕笔记1-22级.pdf",
+      "blob_sha": "50101d8d6b096b8d643b0ae4f075af13985cb157",
+      "action": "mixed_pages_note",
+      "note": "保留整份激光笔记；第 2–6 页为通信系统、信道及模拟调制，第 7 页进入激光基本原理。不拆分、不复制。"
+    },
+    {
+      "id": "F0110",
+      "repo_id": "22CS14004",
+      "path": "作业/速查题库-HIT外置学习资料库.docx",
+      "blob_sha": "e7530cb1a22b4e1fc1053840f8c4585f70c3479a",
+      "action": "source_blocker_only",
+      "note": "转换中少量 Symbol/Wingdings 私用码显示为方框；不据上下文猜补。"
+    },
+    {
+      "id": "F0355",
+      "repo_id": "COURSE-D86D957E5863",
+      "path": "笔记/误差理论与不确定度分析/薪火笔记社-误差理论和不确定度分析（已损坏）.zip",
+      "blob_sha": "c473ec73f2e72092199186e1418f339f71f895ce",
+      "action": "source_blocker_only",
+      "note": "ZIP 不能枚举成员，内部文件和页数未知。"
+    },
+    {
+      "id": "F0362",
+      "repo_id": "COURSE-EB99A4CE876A",
+      "path": "笔记/热力学与统计物理/笔记1-23级.pdf",
+      "blob_sha": "954aec233c0b4ada15a259e6b1a46fe951641e5b",
+      "action": "source_blocker_only",
+      "note": "黑底手写笔画缺失，局部公式和细字无法可靠逐字辨认。"
+    },
+    {
+      "id": "F0426",
+      "repo_id": "COURSES-RA-00CA87781A37",
+      "path": "教程/机械设计原理与方法/低速轴.pdf",
+      "blob_sha": "dad943dd24e078dce4bb0d910ff3c49f222af88a",
+      "action": "source_blocker_only",
+      "note": "图签及技术要求的中文映射缺失，不能据几何图形或文件名补字。"
+    },
+    {
+      "id": "F0445",
+      "repo_id": "COURSES-RA-3EA87D20A2E2",
+      "path": "笔记/笔记2-23级.pdf",
+      "blob_sha": "a038bd6650b55b5a3f1f0d5830c80c595178e6ea",
+      "action": "source_blocker_only",
+      "note": "第 7 页源位图含不可逆马赛克。"
+    },
+    {
+      "id": "F0523",
+      "repo_id": "COURSES-RA-9A906994DD1F",
+      "path": "实验/太阳能电池2025.pdf",
+      "blob_sha": "a00af7172d8b37899e120e3bb3631ac05d31730c",
+      "action": "mixed_pages_note",
+      "note": "保留太阳能电池实验原件；第 5–6 页为落球法粘度数据及结论。不与其他报告交换页面。"
+    },
+    {
+      "id": "F0529",
+      "repo_id": "COURSES-RA-9A906994DD1F",
+      "path": "实验/液体粘度2025.pdf",
+      "blob_sha": "a1690518703a0977dc20e08ef8c76f876df97a43",
+      "action": "mixed_pages_note",
+      "note": "保留液体粘度实验原件；第 5 页为太阳能电池的暗伏安特性及填充因子等结论。不与其他报告交换页面。"
+    },
+    {
+      "id": "F0585",
+      "repo_id": "COURSES-T10-CAC32F2418",
+      "path": "作业/数学分析部分习题讲义.pdf",
+      "blob_sha": "d252421fbb6ddbc41bd804e4c3e2aabe8e926266",
+      "action": "source_blocker_only",
+      "note": "第 63 页引用未定义内容流，第 492 页局部公式叠印。"
+    },
+    {
+      "id": "F0586",
+      "repo_id": "COURSES-T10-CAC32F2418",
+      "path": "作业/数学分析题解精粹  第2版.pdf",
+      "blob_sha": "ef673c2037dcdf72ac858b3678b040b60115cabc",
+      "action": "source_blocker_only",
+      "note": "第 610 页封底机构简介局部被白块遮挡。"
+    },
+    {
+      "id": "F0592",
+      "repo_id": "SHARED-43F54FDD7DB3",
+      "path": "笔记/薪火笔记社-控制科学与技术（已损坏）.zip",
+      "blob_sha": "15dc09f4d11fb41a0a0ec843f281e5deb8eb2a2d",
+      "action": "source_blocker_only",
+      "note": "ZIP 不能枚举成员，内部文件和页数未知。"
+    }
+  ]
+}

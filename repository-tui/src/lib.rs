@@ -1,5 +1,6 @@
 pub mod app;
 pub mod browser_login;
+pub mod classification;
 pub mod curriculum;
 pub mod jwts;
 pub mod json_store;

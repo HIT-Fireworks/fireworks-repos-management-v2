@@ -12,6 +12,10 @@ use tempfile::TempDir;
 use unicode_normalization::UnicodeNormalization;
 use base64::Engine;
 
+#[path = "classification_control.rs"]
+mod classification_control;
+use classification_control::{validate_classified_operation, validate_publication};
+
 const DEFAULT_MANIFEST: &str = "data/repository-manifest.no-collection.v4.json";
 const DEFAULT_TOPOLOGY: &str = "config/repository-topology.v4.json";
 const DEFAULT_ROUTES: &str = "config/repository-file-routes.v4.json";
@@ -209,6 +213,10 @@ pub struct RepositorySyncPreview {
     pub baseline: Value,
     #[serde(default)]
     pub identity_sha256: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub classification_files: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub classification_ruleset_digest: String,
     pub create_repositories: Vec<String>,
     pub archive_repositories: Vec<String>,
     pub metadata_repositories: Vec<String>,
@@ -378,6 +386,7 @@ pub struct Manager {
     manifest: Value,
     topology: Value,
     routes: Value,
+    classification_files: BTreeMap<String, Value>,
 }
 
 impl Manager {
@@ -400,6 +409,7 @@ impl Manager {
             manifest: Value::Null,
             topology: Value::Null,
             routes: Value::Null,
+            classification_files: BTreeMap::new(),
         }
     }
 
@@ -449,6 +459,11 @@ impl Manager {
         validate_state(&self.topology, &self.routes, false)?;
         validate_direct_manifest(&self.manifest)?;
         validate_resource_layout(&self.manifest, &self.routes)?;
+        self.classification_files = if self.manifest.get("classification").is_some() {
+            let files = crate::classification::read_support_files(&self.workspace)?;
+            crate::classification::validate(&self.manifest, &files, crate::classification::ruleset_digest(&self.manifest)?)?;
+            files
+        } else { BTreeMap::new() };
         Ok(())
     }
 
@@ -1046,6 +1061,7 @@ impl Manager {
     ) -> Result<RepositoryLifecyclePreview> {
         self.require_current_workspace()?;
         validate_repository_preview(preview)?;
+        validate_publication(preview)?;
         if preview.baseline != self.workspace_identity() {
             bail!("本地三份管理数据已变化，请重新生成预览")
         }
@@ -1217,6 +1233,7 @@ impl Manager {
     ) -> Result<UpdateExecutionJournal> {
         self.require_current_workspace()?;
         validate_repository_preview(state_preview)?;
+        validate_publication(state_preview)?;
         let current_identity = self.workspace_identity();
         let target_identity = json!({
             "manifest_sha256":canonical_sha256(&state_preview.manifest),
@@ -1427,6 +1444,9 @@ impl Manager {
             routes: self.routes.clone(),
             baseline: self.workspace_identity(),
             identity_sha256: String::new(),
+            classification_files: self.classification_files.clone(),
+            classification_ruleset_digest: self.manifest.pointer("/classification/ruleset_digest")
+                .and_then(Value::as_str).unwrap_or("").to_owned(),
             create_repositories: Vec::new(),
             archive_repositories: Vec::new(),
             metadata_repositories,
@@ -1783,6 +1803,7 @@ impl Manager {
     pub fn apply(&mut self, plan: &PlannedOperation) -> Result<Value> {
         self.require_current_workspace()?;
         validate_plan_identity(&plan.plan)?;
+        validate_classified_operation(&plan.plan)?;
         if self.plan_phase(&plan.plan) != "before" {
             bail!("资料状态已经变化，请重新开始这次操作。")
         }
@@ -1901,6 +1922,10 @@ impl Manager {
         if self.disk_workspace_identity()? != self.workspace_identity() {
             bail!("磁盘上的管理数据已变化，请刷新后重新审阅")
         }
+        if !self.classification_files.is_empty()
+            && crate::classification::read_support_files(&self.workspace)? != self.classification_files {
+            bail!("分类报告或规则配置已变化，请刷新后重新审阅")
+        }
         Ok(())
     }
 
@@ -2001,6 +2026,11 @@ impl Manager {
         plan["after"]["manifest_sha256"] = json!(canonical_sha256(&manifest));
         validate_resource_layout(&manifest, &plan["after"]["routes"])?;
         plan["after"]["manifest"] = manifest;
+        plan["after"]["classification_required"] = json!(self.manifest.get("classification").is_some());
+        if plan["after"]["manifest"].get("classification").is_some() {
+            plan["after"]["classification_files"] = json!(self.classification_files);
+            plan["after"]["classification_ruleset_digest"] = json!(crate::classification::ruleset_digest(&self.manifest)?);
+        }
         validate_direct_manifest(&self.manifest)?;
         let operation_id = string_field(&plan, "operation_id").to_string();
         let organization = string_field(&self.topology, "organization").to_string();
@@ -2800,6 +2830,7 @@ impl Manager {
 
     fn resume_journal(&self, journal_path: &Path, journal: &mut Value) -> Result<()> {
         let plan = self.validate_journal(journal)?;
+        validate_classified_operation(&plan)?;
         self.validate_remote_baseline(&plan, Some(journal))?;
         let phase = self.plan_phase_with_journal(&plan, Some(journal));
         if phase == "drifted" {
@@ -2825,7 +2856,9 @@ impl Manager {
         self.require_current_workspace()?;
         validate_state(&after_topology, &effective_routes, false)?;
         let after_manifest = plan.pointer("/after/manifest").context("计划缺少目标 manifest")?;
-        atomic_json_many(&[(&self.manifest_path, after_manifest), (&self.topology_path, &after_topology), (&self.routes_path, &effective_routes)])?;
+        let classification_files = plan.pointer("/after/classification_files")
+            .map(|value| serde_json::from_value(value.clone())).transpose()?.unwrap_or_default();
+        self.persist_classified_state(after_manifest, &after_topology, &effective_routes, &classification_files)?;
         add_stage(journal, "local-state");
         journal["status"] = json!("completed");
         journal["completed_at"] = json!(now());
@@ -3358,12 +3391,15 @@ impl Manager {
             .filter_map(|binding| binding.get("repo_id").and_then(Value::as_str))
             .map(ToOwned::to_owned)
             .collect::<BTreeSet<_>>();
+        let (classification_files, classification_ruleset_digest) = self.classification_for_candidate(&mut manifest)?;
         Ok(RepositorySyncPreview {
             manifest,
             topology,
             routes,
             baseline: self.workspace_identity(),
             identity_sha256: String::new(),
+            classification_files,
+            classification_ruleset_digest,
             create_repositories: create_repositories.iter().cloned().collect(),
             archive_repositories: Vec::new(),
             metadata_repositories: metadata_repositories.into_iter().collect(),
@@ -3388,6 +3424,7 @@ impl Manager {
     pub fn apply_repository_sync_preview(&mut self, preview: &RepositorySyncPreview) -> Result<()> {
         self.require_current_workspace()?;
         validate_repository_preview(preview)?;
+        validate_publication(preview)?;
         let current = self.workspace_identity();
         let target = json!({
             "manifest_sha256":canonical_sha256(&preview.manifest),
@@ -3402,11 +3439,7 @@ impl Manager {
         if preview.baseline != current {
             bail!("本地三份管理数据已变化，请重新生成预览")
         }
-        atomic_json_many(&[
-            (&self.manifest_path, &preview.manifest),
-            (&self.topology_path, &preview.topology),
-            (&self.routes_path, &preview.routes),
-        ])?;
+        self.persist_classified_state(&preview.manifest, &preview.topology, &preview.routes, &preview.classification_files)?;
         self.reload()?;
         self.complete_matching_curriculum_reviews()?;
         Ok(())
@@ -3807,9 +3840,12 @@ struct RepositoryPreviewJson<'a> {
 impl Serialize for RepositoryPreviewJson<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         let p = self.preview;
-        let mut map = serializer.serialize_map(Some(if self.include_identity { 14 } else { 13 }))?;
+        let extra = usize::from(!p.classification_files.is_empty()) + usize::from(!p.classification_ruleset_digest.is_empty());
+        let mut map = serializer.serialize_map(Some(if self.include_identity { 14 + extra } else { 13 + extra }))?;
         map.serialize_entry("archive_repositories", &p.archive_repositories)?;
         map.serialize_entry("baseline", &p.baseline)?;
+        if !p.classification_files.is_empty() { map.serialize_entry("classification_files", &p.classification_files)?; }
+        if !p.classification_ruleset_digest.is_empty() { map.serialize_entry("classification_ruleset_digest", &p.classification_ruleset_digest)?; }
         map.serialize_entry("create_repositories", &p.create_repositories)?;
         map.serialize_entry("descriptor_count", &p.descriptor_count)?;
         if self.include_identity { map.serialize_entry("identity_sha256", &p.identity_sha256)?; }
@@ -4100,6 +4136,10 @@ fn encode_path_component(value: &str) -> String {
 }
 
 fn atomic_json_many(replacements: &[(&PathBuf, &Value)]) -> Result<()> {
+    atomic_json_many_inner(replacements, &[])
+}
+
+fn atomic_json_many_inner(replacements: &[(&PathBuf, &Value)], new_paths: &[PathBuf]) -> Result<()> {
     let mut staged = Vec::new();
     let mut backups = Vec::new();
     for (path, value) in replacements {
@@ -4115,6 +4155,7 @@ fn atomic_json_many(replacements: &[(&PathBuf, &Value)]) -> Result<()> {
         if backup.exists() {
             bail!("检测到上次更新留下的备份，请先恢复该任务")
         }
+        if !path.exists() && new_paths.contains(path) { continue; }
         if !path.is_file() {
             bail!("原始管理数据缺失，不能切换状态")
         }
@@ -4201,16 +4242,24 @@ fn registry_dynamic_tree_refs(preview: &RepositorySyncPreview) -> Result<BTreeMa
     files.insert("repository-manifest.json".to_string(), Cow::Borrowed(&preview.manifest));
     files.insert("repository-topology.v4.json".to_string(), Cow::Borrowed(&preview.topology));
     files.insert("repository-file-routes.v4.json".to_string(), Cow::Owned(public_repository_routes(preview)?));
-    for (field, label) in [
-        ("curriculum_plans", "培养方案"),
-        ("curriculum_records", "课程记录"),
-        ("course_descriptors", "课程描述"),
+    for (path, value) in &preview.classification_files {
+        if path != crate::classification::REPORT && !crate::classification::CONFIGS.contains(&path.as_str()) {
+            bail!("未授权的分类配套文件：{path}")
+        }
+        files.insert(path.clone(), Cow::Borrowed(value));
+    }
+    for (field, label, prefix) in [
+        ("curriculum_plans", "培养方案", "curriculum/plans/"),
+        ("curriculum_records", "课程记录", "curriculum/records/"),
+        ("course_descriptors", "课程描述", "curriculum/descriptors/"),
     ] {
         for value in array_at(&preview.manifest, field)? {
             let path = string_field(value, "metadata_path");
             if path.is_empty() { bail!("{label}缺少 Registry 路径"); }
             safe_path(path)?;
-            files.insert(path.to_owned(), Cow::Borrowed(value));
+            if !path.starts_with(prefix) || files.insert(path.to_owned(), Cow::Borrowed(value)).is_some() {
+                bail!("{label}的 Registry 路径重复或超出范围：{path}")
+            }
         }
     }
     let indexes = preview.manifest.get("curriculum_metadata_indexes").context("manifest 缺少课程索引")?;
@@ -4299,6 +4348,9 @@ fn remote_repository_metadata(organization: &str, repo_id: &str, remote: &str) -
 }
 
 fn sync_registry(plan: &RegistrySyncPlan, operation_id: &str) -> Result<String> {
+    let manifest = plan.files.get("repository-manifest.json").context("Registry 预览缺少清单")?;
+    crate::classification::validate(manifest, &plan.files, crate::classification::ruleset_digest(manifest)?)?;
+    for path in plan.files.keys() { safe_path(path)?; }
     if remote_revision(&plan.remote_url)? != plan.baseline {
         bail!("课程注册表已经变化，请重新生成预览")
     }
@@ -4319,6 +4371,7 @@ fn sync_registry(plan: &RegistrySyncPlan, operation_id: &str) -> Result<String> 
         None,
         &[],
     )?;
+    crate::classification::check_registry_rules(&work, manifest, &plan.files)?;
     for relative in [
         "curriculum/plans",
         "curriculum/records",
@@ -4341,6 +4394,9 @@ fn sync_registry(plan: &RegistrySyncPlan, operation_id: &str) -> Result<String> 
         }
     }
     for (relative, value) in &plan.files {
+        // Rule digests cover source bytes. They were checked above and remain
+        // owned by Registry; JSON reserialization would invalidate that digest.
+        if crate::classification::CONFIGS.contains(&relative.as_str()) { continue; }
         let path = work.join(relative);
         atomic_json(&path, value)?;
     }
@@ -5075,6 +5131,11 @@ fn manifest_for_routes(before: &Value, topology: &Value, routes: &Value) -> Resu
     if let Some(summary) = manifest.get_mut("summary").and_then(Value::as_object_mut) {
         summary.insert("repository_count".into(), json!(repositories(topology)?.len()));
     }
+    if manifest.get("classification").is_some()
+        && manifest.pointer("/classification/input_digest").and_then(Value::as_str)
+            != Some(crate::classification::input_digest(&manifest)?.as_str()) {
+        crate::classification::strip_generated(&mut manifest);
+    }
     Ok(manifest)
 }
 
@@ -5766,6 +5827,7 @@ mod curriculum_rebuild_tests {
             .rebuild_from_snapshot(&snapshot, &BTreeMap::new())
             .unwrap();
         finalize_repository_preview(&mut preview, &manager.workspace_identity()).unwrap();
+        classification_control::approve_fixture(&mut preview);
         manager.apply_repository_sync_preview(&preview).unwrap();
         assert_eq!(
             manager.manifest["curriculum_records"]
@@ -5890,6 +5952,7 @@ mod registry_lifecycle_tests {
         }] };
         let mut state = manager.rebuild_from_snapshot(&snapshot, &BTreeMap::new()).unwrap();
         finalize_repository_preview(&mut state, &manager.workspace_identity()).unwrap();
+        classification_control::approve_fixture(&mut state);
         let mut remote = manager.plan_remote_sync(&state).unwrap();
         remote.organization = "Org".into();
         remote.actions = vec![lifecycle_action()];
@@ -6217,6 +6280,7 @@ mod registry_lifecycle_tests {
         git(&work, &["config", "user.name", "Registry Test"]);
         git(&work, &["config", "user.email", "registry@example.invalid"]);
         fs::write(work.join("README.md"), "registry").unwrap();
+        crate::classification::tests::write_fixture_sources(&work);
         git(&work, &["add", "."]);
         git(&work, &["commit", "-m", "seed"]);
         git(&work, &["branch", "-M", "main"]);
@@ -6265,6 +6329,7 @@ mod registry_lifecycle_tests {
             .rebuild_from_snapshot(&snapshot, &BTreeMap::new())
             .unwrap();
         finalize_repository_preview(&mut preview, &manager.workspace_identity()).unwrap();
+        classification_control::approve_fixture(&mut preview);
         let files = registry_dynamic_tree(&preview).unwrap();
         assert!(files.contains_key("repository-manifest.json"));
         assert!(files
@@ -6279,6 +6344,42 @@ mod registry_lifecycle_tests {
         let commit = sync_registry(&plan, "test-update").unwrap();
         assert!(is_hex(&commit, 40));
         verify_registry(&plan, Some(&commit)).unwrap();
+        for path in crate::classification::CONFIGS.into_iter().chain(crate::classification::SCRIPTS) {
+            let published = git(&registry, &["show", &format!("main:{path}")]);
+            let expected = if path.starts_with("config/") { crate::classification::tests::CONFIG_BYTES }
+                else { crate::classification::tests::SCRIPT_BYTES };
+            assert_eq!(published.as_bytes(), expected);
+        }
+    }
+
+    #[test]
+    fn classification_sync_rejects_source_drift_already_in_frozen_remote_head() {
+        for (index, path) in [crate::classification::SCRIPTS[0], crate::classification::CONFIGS[0]].into_iter().enumerate() {
+            let (temp, manager) = curriculum_rebuild_tests::fixture();
+            let registry = seed_registry(temp.path());
+            let snapshot = crate::curriculum::baseline_snapshot(&manager.manifest).unwrap();
+            let mut preview = manager.rebuild_from_snapshot(&snapshot, &BTreeMap::new()).unwrap();
+            finalize_repository_preview(&mut preview, &manager.workspace_identity()).unwrap();
+            classification_control::approve_fixture(&mut preview);
+            let work = temp.path().join("registry-work");
+            atomic_json(&work.join("repository-manifest.json"), &preview.manifest).unwrap();
+            let target = work.join(path);
+            let mut bytes = fs::read(&target).unwrap();
+            bytes.extend_from_slice(if index == 0 { b"# changed source\n" } else { b"\n" });
+            fs::write(target, bytes).unwrap();
+            git(&work, &["add", "."]);
+            git(&work, &["commit", "-m", "synthetic preexisting source drift"]);
+            git(&work, &["push", "origin", "main"]);
+            let remote_url = registry.to_string_lossy().into_owned();
+            let frozen = remote_revision(&remote_url).unwrap();
+            let plan = RegistrySyncPlan {
+                remote_url: remote_url.clone(), baseline: frozen.clone(),
+                files: registry_dynamic_tree(&preview).unwrap(), identity_sha256: String::new(),
+            };
+            let error = sync_registry(&plan, "synthetic-must-not-publish").unwrap_err();
+            assert!(error.to_string().contains(path), "{error:#}");
+            assert_eq!(remote_revision(&remote_url).unwrap(), frozen);
+        }
     }
 
     #[test]
@@ -6299,6 +6400,7 @@ mod registry_lifecycle_tests {
             .rebuild_from_snapshot(&snapshot, &BTreeMap::new())
             .unwrap();
         finalize_repository_preview(&mut preview, &manager.workspace_identity()).unwrap();
+        classification_control::approve_fixture(&mut preview);
         let remote_preview = manager.plan_remote_sync(&preview).unwrap();
         let journal = manager
             .execute_remote_sync(&preview, &remote_preview)
@@ -6335,6 +6437,7 @@ mod registry_lifecycle_tests {
             .rebuild_from_snapshot(&snapshot, &BTreeMap::new())
             .unwrap();
         finalize_repository_preview(&mut preview, &manager.workspace_identity()).unwrap();
+        classification_control::approve_fixture(&mut preview);
         let remote_preview = manager.plan_remote_sync(&preview).unwrap();
         let journal = manager
             .execute_remote_sync(&preview, &remote_preview)

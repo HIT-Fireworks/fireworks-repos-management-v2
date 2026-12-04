@@ -352,7 +352,8 @@ impl UiState {
             .dashboard
             .client
             .current_repository_sync_preview()
-            .and_then(|preview| {
+            .and_then(|mut preview| {
+                self.dashboard.client.prepare_classification_handoff(&mut preview)?;
                 let remote = self.dashboard.client.plan_remote_sync(&preview)?;
                 Ok((preview, remote))
             }) {
@@ -743,10 +744,11 @@ impl UiState {
     }
 
     fn prepare_update_remote(&mut self) {
-        let Some(preview) = &self.update_preview else {
+        let Some(preview) = &mut self.update_preview else {
             return;
         };
-        match self.dashboard.client.plan_remote_sync(preview) {
+        match self.dashboard.client.prepare_classification_handoff(preview)
+            .and_then(|()| self.dashboard.client.plan_remote_sync(preview)) {
             Ok(remote) => {
                 self.remote_preview = Some(remote);
                 self.page = Page::RemotePreview;
