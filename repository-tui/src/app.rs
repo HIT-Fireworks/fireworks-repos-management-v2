@@ -84,15 +84,28 @@ enum UnifiedTask {
     Update(UpdateExecutionJournal),
     CurriculumReview(CurriculumReviewSummary),
 }
-type LoginRunner = fn(&AtomicBool) -> Result<UpdateSession, String>;
+type LoginRunner = fn(&AtomicBool, Option<PlanKind>, &mpsc::Sender<String>) -> Result<UpdateSession, String>;
 
-fn run_browser_login(cancelled: &AtomicBool) -> Result<UpdateSession, String> {
+fn run_browser_login(
+    cancelled: &AtomicBool,
+    diagnostic: Option<PlanKind>,
+    progress: &mpsc::Sender<String>,
+) -> Result<UpdateSession, String> {
     let client = crate::browser_login::BrowserLogin::authenticated_client(
         crate::jwts::DEFAULT_HIT_BASE_URL,
         cancelled,
     )
     .map_err(|error| error.to_string())?;
-    UpdateSession::from_client(client, PlanKind::Execution).map_err(|error| error.to_string())
+    match diagnostic {
+        Some(kind) => UpdateSession::from_client(client, kind),
+        None => UpdateSession::capture_full(client, |message| {
+            if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(anyhow!("已取消教务更新"));
+            }
+            progress.send(message).map_err(|_| anyhow!("已取消教务更新"))
+        }),
+    }
+    .map_err(|error| format!("{error:#}"))
 }
 
 struct UiState {
@@ -141,6 +154,7 @@ struct UiState {
 
 struct LoginJob {
     cancelled: Arc<AtomicBool>,
+    progress: Receiver<String>,
     result: Receiver<Result<UpdateSession, String>>,
 }
 
@@ -320,7 +334,11 @@ impl UiState {
 
     fn open_home_item(&mut self) -> bool {
         match self.home_index {
-            0 => self.start_login(),
+            0 => {
+                self.update_kind_index = 0;
+                self.page = Page::UpdateKind;
+                self.notice = "旧年级的计划也会修订。常态更新请保留默认选项，定向诊断只核对所选范围。".into();
+            }
             1 => {
                 self.page = Page::Browse;
                 self.browse_index = 0;
@@ -371,12 +389,19 @@ impl UiState {
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
         let runner = self.login_runner;
+        let diagnostic = match self.update_kind_index {
+            0 => None,
+            1 => Some(PlanKind::Execution),
+            _ => Some(PlanKind::Curriculum),
+        };
+        let (progress, updates) = mpsc::channel();
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = sender.send(runner(&worker_cancelled));
+            let _ = sender.send(runner(&worker_cancelled, diagnostic, &progress));
         });
         self.login_job = Some(LoginJob {
             cancelled,
+            progress: updates,
             result: receiver,
         });
         self.page = Page::UpdateLogin;
@@ -392,17 +417,41 @@ impl UiState {
 
     fn poll_login(&mut self) {
         let result = match self.login_job.as_ref() {
-            Some(job) => job.result.try_recv(),
+            Some(job) => {
+                if let Some(message) = job.progress.try_iter().last() {
+                    self.notice = message;
+                }
+                job.result.try_recv()
+            }
             None => return,
         };
         match result {
-            Ok(Ok(session)) => {
+            Ok(Ok(mut session)) => {
                 self.login_job = None;
+                if self.update_kind_index == 0 {
+                    if session.status.full_catalog_complete && session.candidate.is_none() {
+                        self.result_text = session.status.message;
+                        self.notice = "目录中没有可导入的非空计划，未生成审阅任务。".into();
+                        self.page = Page::Result;
+                        return;
+                    }
+                    if let Err(error) = self.dashboard.client.stage_full_capture(&mut session) {
+                        self.notice = human_error(&error);
+                        return;
+                    }
+                    self.update_diff_index = 0;
+                    self.notice = session.status.message.clone();
+                    self.page = Page::UpdateDiff;
+                } else {
+                    self.update_grade_index = 0;
+                    self.update_college_index = 0;
+                    self.page = Page::UpdateGrade;
+                    self.notice = match session.kind {
+                        PlanKind::Execution => "定向诊断：选择入学年级。",
+                        PlanKind::Curriculum => "定向诊断：选择方案版本；版本年份不是入学年级。",
+                    }.into();
+                }
                 self.update_session = Some(session);
-                self.update_grade_index = 0;
-                self.update_kind_index = 0;
-                self.page = Page::UpdateKind;
-                self.notice = "登录成功，请选择执行教学计划或培养方案。".to_string();
             }
             Ok(Err(error)) => {
                 self.login_job = None;
@@ -413,37 +462,6 @@ impl UiState {
                 self.login_job = None;
                 self.notice = "登录窗口连接已结束，请按 Enter 重试。".to_string();
             }
-        }
-    }
-
-    fn choose_source_kind(&mut self) {
-        let kind = if self.update_kind_index == 0 {
-            PlanKind::Execution
-        } else {
-            PlanKind::Curriculum
-        };
-        let Some(session) = &mut self.update_session else {
-            return;
-        };
-        let result = if session.kind == kind {
-            Ok(())
-        } else {
-            self.dashboard.client.select_source_kind(session, kind)
-        };
-        match result {
-            Ok(()) => {
-                self.update_grade_index = 0;
-                self.update_college_index = 0;
-                self.update_majors.clear();
-                self.selected_majors.clear();
-                self.page = Page::UpdateGrade;
-                self.notice = match kind {
-                    PlanKind::Execution => "选择入学年级；执行计划与培养方案版本分别保存。",
-                    PlanKind::Curriculum => "选择方案版本；版本年份不代表入学年级。",
-                }
-                .to_string();
-            }
-            Err(error) => self.notice = human_error(&error),
         }
     }
 
@@ -544,7 +562,7 @@ impl UiState {
             Ok(()) => {
                 self.update_diff_index = 0;
                 self.page = Page::UpdateDiff;
-                self.notice = "逐条选择接受教务变化或保留现状".to_string();
+                self.notice = session.status.message.clone();
             }
             Err(error) => self.notice = human_error(&error),
         }
@@ -615,6 +633,10 @@ impl UiState {
         let Some(session) = &self.update_session else {
             return;
         };
+        if session.status.change_count == 0 {
+            self.go_home();
+            return;
+        }
         if session.status.pending_decision_count > 0 {
             self.notice = format!(
                 "还有 {} 条变化没有决定",
@@ -788,7 +810,7 @@ impl UiState {
     fn move_current(&mut self, down: bool) {
         let len = match self.page {
             Page::Home => HOME_ITEMS.len(),
-            Page::UpdateKind => 2,
+            Page::UpdateKind => 3,
             Page::UpdateGrade => self
                 .update_session
                 .as_ref()
@@ -1331,7 +1353,11 @@ fn handle_key(state: &mut UiState, key: KeyEvent) -> bool {
         KeyCode::Esc => match state.page {
             Page::Home => return true,
             Page::Detail => state.page = Page::Browse,
-            Page::UpdateGrade => state.page = Page::UpdateKind,
+            Page::UpdateGrade => {
+                state.clear_update();
+                state.page = Page::UpdateKind;
+                state.notice = "请选择更新范围。".into();
+            }
             Page::UpdateCollege => state.page = Page::UpdateGrade,
             Page::UpdateMajors => state.page = Page::UpdateCollege,
             Page::UpdateDiffDetail | Page::UpdateAssignment | Page::UpdatePreview => {
@@ -1374,8 +1400,8 @@ fn handle_key(state: &mut UiState, key: KeyEvent) -> bool {
         }
         KeyCode::Enter => match state.page {
             Page::Home => return state.open_home_item(),
-            Page::UpdateLogin => state.start_login(),
-            Page::UpdateKind => state.choose_source_kind(),
+            Page::UpdateLogin if state.login_job.is_none() => state.start_login(),
+            Page::UpdateKind => state.start_login(),
             Page::UpdateGrade => state.choose_grade(),
             Page::UpdateCollege => state.choose_college(),
             Page::UpdateMajors => state.toggle_major(),
@@ -1443,15 +1469,19 @@ fn draw(frame: &mut Frame<'_>, state: &UiState) {
         Page::UpdateKind => draw_options(
             frame,
             vertical[1],
-            "选择教学数据来源",
+            "更新范围 · 选择后打开学校登录窗口",
             &[
                 CatalogOption {
+                    code: "full".into(),
+                    name: "全量更新（默认）  全部培养方案版本、全部入学年级、所有学院和专业".into(),
+                },
+                CatalogOption {
                     code: "execution".into(),
-                    name: "执行教学计划 — 按入学年级查询课程、模块和毕业要求".into(),
+                    name: "定向诊断          执行教学计划 · 选择入学年级、学院和专业".into(),
                 },
                 CatalogOption {
                     code: "curriculum".into(),
-                    name: "培养方案 — 按方案版本查询；版本年份不是入学年级".into(),
+                    name: "定向诊断          培养方案 · 选择版本、学院和专业（版本年份不是入学年级）".into(),
                 },
             ],
             state.update_kind_index,
@@ -1586,7 +1616,7 @@ fn draw_home(frame: &mut Frame<'_>, area: Rect, state: &UiState) {
         ])
         .split(area);
     frame.render_widget(
-        Paragraph::new("欢迎使用薪火仓库管理工具\n可以更新教务数据，也可以管理 GitHub 仓库。")
+        Paragraph::new("欢迎使用薪火仓库管理工具\n教务更新默认核对全部培养方案版本和全部入学年级。")
             .alignment(ratatui::layout::Alignment::Center)
             .style(
                 Style::default()
@@ -1626,9 +1656,13 @@ fn draw_home(frame: &mut Frame<'_>, area: Rect, state: &UiState) {
 
 fn draw_login_status(frame: &mut Frame<'_>, area: Rect, state: &UiState) {
     let status = if state.login_job.is_some() {
-        "正在等待浏览器登录完成……"
+        if state.update_kind_index == 0 {
+            "登录后自动读取全部培养方案和执行教学计划，进度见下方。"
+        } else {
+            "登录后选择定向诊断范围。"
+        }
     } else {
-        "登录未完成。按 Enter 重新打开登录窗口。"
+        "本次更新未完成。按 Enter 重试，或按 Esc 返回。"
     };
     let lines = vec![
         Line::raw(""),
@@ -1643,7 +1677,7 @@ fn draw_login_status(frame: &mut Frame<'_>, area: Rect, state: &UiState) {
         Line::raw("程序会自动检测登录结果，无需复制 Cookie。"),
         Line::raw("统一身份认证保存在本机专用浏览器中，可刷新短期教务登录。"),
         Line::raw(""),
-        Line::raw("Enter：重试    Esc：取消并返回"),
+        Line::raw("Esc：取消并返回，不修改正式数据"),
     ];
     frame.render_widget(
         Paragraph::new(lines)
@@ -1769,7 +1803,7 @@ fn draw_diff(frame: &mut Frame<'_>, area: Rect, state: &UiState) {
     .map(|index| {
         if index == diff.changes.len() {
             return Row::new([
-                "完成审阅并生成仓库变更预览".to_string(),
+                if diff.changes.is_empty() { "已核对范围无教学变化，返回首页" } else { "完成审阅并生成仓库变更预览" }.to_string(),
                 format!("未决定 {} 条", session.status.pending_decision_count),
             ])
             .style(selected_style(index == state.update_diff_index));
@@ -2374,7 +2408,7 @@ fn draw_system(frame: &mut Frame<'_>, area: Rect, state: &UiState) {
 }
 
 fn draw_help(frame: &mut Frame<'_>, area: Rect) {
-    frame.render_widget(Paragraph::new("↑↓ 选择，Enter 确认，Esc 返回。\n\n教务更新：在学校浏览器窗口登录，选择执行教学计划的年级或培养方案的版本、院系和专业。官方专业类型与代码会完整显示。\n\n差异审阅：Enter 选择，V 查看新旧字段，A 全部接受，R 全部保留。选择自动保存，可从任务记录恢复。\n\n新课程：每个代码独立选择现有资料库或新建，不因同名自动共享资料。\n\n预览：先检查本地结果，再检查远端，最后确认才执行。学校暂未返回的课程不等于资料应删除。\n\n统一身份认证保存在本机专用浏览器中，用于刷新教务登录；不需要复制 Cookie。").wrap(Wrap { trim: false }).block(Block::default().borders(Borders::ALL).title(" 使用帮助 ")), area);
+    frame.render_widget(Paragraph::new("↑↓ 选择，Enter 确认，Esc 返回。\n\n教务更新：默认核对全部培养方案版本、所有历史及当前入学年级、学院和专业。旧年级也可能在大二、大三修订。定向诊断只核对所选范围。\n\n差异审阅：Enter 选择，V 查看新旧字段，A 全部接受，R 全部保留。选择自动保存，可从任务记录恢复。\n\n新课程：每个代码独立选择现有资料库或新建，不因同名自动共享资料。\n\n预览：先检查本地结果，再检查远端，最后确认才执行。未查询和空表不删除原有记录。\n\n统一身份认证保存在本机专用浏览器中，用于刷新教务登录；不需要复制 Cookie。").wrap(Wrap { trim: false }).block(Block::default().borders(Borders::ALL).title(" 使用帮助 ")), area);
 }
 
 fn draw_result(frame: &mut Frame<'_>, area: Rect, state: &UiState) {
@@ -2607,7 +2641,10 @@ mod tests {
     #[test]
     fn first_time_user_can_open_update_with_enter() {
         let mut state = test_state();
-        state.login_runner = |_| Err("测试结束".to_string());
+        state.login_runner = |_, _, _| Err("测试结束".to_string());
+        handle_key(&mut state, press(KeyCode::Enter));
+        assert_eq!(state.page, Page::UpdateKind);
+        assert!(rendered_text(&state).contains("全量更新（默认）"));
         handle_key(&mut state, press(KeyCode::Enter));
         assert_eq!(state.page, Page::UpdateLogin);
     }
@@ -2626,6 +2663,7 @@ mod tests {
         let (_sender, receiver) = mpsc::channel::<Result<UpdateSession, String>>();
         state.login_job = Some(LoginJob {
             cancelled: Arc::clone(&cancelled),
+            progress: mpsc::channel().1,
             result: receiver,
         });
 
@@ -2658,14 +2696,16 @@ mod tests {
         };
         sender.send(Ok(session)).unwrap();
         state.page = Page::UpdateLogin;
+        state.update_kind_index = 1;
         state.login_job = Some(LoginJob {
             cancelled: Arc::new(AtomicBool::new(false)),
+            progress: mpsc::channel().1,
             result: receiver,
         });
 
         state.poll_login();
 
-        assert_eq!(state.page, Page::UpdateKind);
+        assert_eq!(state.page, Page::UpdateGrade);
         assert_eq!(state.update_session.unwrap().catalog.grades[0].code, "2025");
     }
     #[test]
@@ -2716,9 +2756,14 @@ mod tests {
         assert!(text.contains("执行教学计划"));
         assert!(text.contains("培养方案"));
         assert!(text.contains("版本年份不是入学年级"));
+        assert!(text.contains("全部入学年级"));
+        assert!(text.contains("定向诊断"));
         assert_eq!(state.update_kind_index, 0);
         handle_key(&mut state, press(KeyCode::Down));
         assert_eq!(state.update_kind_index, 1);
+        handle_key(&mut state, press(KeyCode::Down));
+        assert_eq!(state.update_kind_index, 2);
+        handle_key(&mut state, press(KeyCode::Up));
         handle_key(&mut state, press(KeyCode::Up));
         assert_eq!(state.update_kind_index, 0);
     }

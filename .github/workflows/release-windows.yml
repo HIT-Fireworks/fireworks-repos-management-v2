@@ -31,6 +31,23 @@ jobs:
         env:
           PYTHONIOENCODING: utf-8
         run: python scripts/package-windows.py
+      - name: Check the extracted Windows package
+        shell: pwsh
+        run: |
+          $zip = Resolve-Path 'dist/fireworks-repository-manager-windows.zip'
+          $dest = Join-Path $env:RUNNER_TEMP 'manager-package'
+          Expand-Archive -LiteralPath $zip -DestinationPath $dest
+          Set-Location -LiteralPath (Join-Path $dest '薪火仓库管理-Windows')
+          $result = & '.\薪火仓库管理.exe' --workspace . --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $check = ($result -join "`n") | ConvertFrom-Json
+          if ($check.health.health -ne 'healthy' -or
+              $check.course_code_routes_loaded -ne $check.course_code_route_total -or
+              $check.file_routes_loaded -ne $check.file_route_total) {
+            throw 'Extracted manager failed inventory validation'
+          }
+          Get-FileHash -LiteralPath $zip -Algorithm SHA256 | Select-Object -ExpandProperty Hash
+          $result
       - uses: actions/upload-artifact@v5
         with:
           name: windows-manager

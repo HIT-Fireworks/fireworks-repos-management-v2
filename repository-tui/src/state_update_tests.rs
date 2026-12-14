@@ -567,6 +567,21 @@ fn offline_session(kind: PlanKind, base_url: &str) -> UpdateSession {
 }
 
 #[test]
+fn review_coverage_counts_distinct_years_not_candidate_size() {
+    let previous = offline_selection(PlanKind::Execution, "2025");
+    let current = offline_selection(PlanKind::Execution, "2026");
+    let baseline = [&previous, &current].into_iter()
+        .map(|selection| (selection.plan_id(), captured_plan(selection)))
+        .collect();
+    let mut session = offline_session(PlanKind::Execution, "https://example.edu");
+    session.selections.push(current);
+    let mut other = session.clone();
+    assert!(review_coverage(&baseline, &[session.clone(), other.clone()]).contains("未核对 1 份"));
+    other.selections = vec![previous];
+    assert!(review_coverage(&baseline, &[session, other]).contains("未核对 0 份"));
+}
+
+#[test]
 fn offline_snapshot_preserves_unselected_plan_and_legacy_identity_and_resumes() {
     let (temporary, manager) = fixture();
     let selection = offline_selection(PlanKind::Curriculum, "2022版");
@@ -585,6 +600,7 @@ fn offline_snapshot_preserves_unselected_plan_and_legacy_identity_and_resumes() 
     restarted.reload().unwrap();
     let resumed = restarted.resume_curriculum_review(&path).unwrap();
     assert!(resumed.client.is_none());
+    assert!(resumed.status.message.contains("沿用 1 份未选计划"));
     assert_eq!(resumed.candidate.unwrap().generated_at, "2026-09-06T01:02:03Z");
 }
 
@@ -669,4 +685,100 @@ fn snapshot_rejects_tampered_capture_before_writing_review() {
         generated_at:"captured".into(), base_url:"https://jwts.example.edu".into(), plans:vec![plan]
     }).is_err());
     assert!(manager.curriculum_reviews().unwrap().is_empty());
+}
+
+#[test]
+fn full_review_resumes_both_sources_without_replacing_empty_or_unqueried_history() {
+    let (temporary, manager) = fixture();
+    let mut session = offline_session(PlanKind::Execution, "https://jwts.example.edu");
+    session.selections = vec![
+        offline_selection(PlanKind::Execution, "2012"),
+        offline_selection(PlanKind::Execution, "2026"),
+        offline_selection(PlanKind::Curriculum, "2022版"),
+        offline_selection(PlanKind::Curriculum, "2024版"),
+    ];
+    let mut plans: Vec<_> = session.selections.iter().map(captured_plan).collect();
+    session.status.confirmed_empty_plan_ids.insert(plans.remove(2).plan_id);
+    session.candidate = Some(CandidateSnapshot {
+        generated_at: "captured".into(), base_url: session.status.base_url.clone(), plans,
+    });
+    manager.stage_full_capture(&mut session).unwrap();
+    let mut reviews = manager.curriculum_reviews().unwrap();
+    assert_eq!(reviews.len(), 1);
+    let review = reviews.pop().unwrap();
+    assert!(review.title.contains("培养方案及执行教学计划"));
+    let mut restarted = Manager::new(temporary.path());
+    restarted.reload().unwrap();
+    let mut resumed = restarted.resume_curriculum_review(Path::new(&review.path)).unwrap();
+    assert!(resumed.status.message.contains("空表 1 份"));
+    assert!(resumed.status.full_catalog_complete);
+    assert_eq!(resumed.status.confirmed_empty_plan_ids,
+        BTreeSet::from([offline_selection(PlanKind::Curriculum, "2022版").plan_id()]));
+    assert_eq!(resumed.selections.len(), 3);
+    assert_eq!(resumed.status.candidate_plan_count, 3);
+    assert_eq!(resumed.status.candidate_record_count, 3);
+    assert!(resumed.status.message.contains("沿用 2 份未核实旧计划"));
+    let changes = &resumed.diff.as_ref().unwrap().changes;
+    assert!(changes.iter().all(|change| change.kind == ChangeKind::Added));
+    for selected in &resumed.selections {
+        assert!(changes.iter().any(|change| change.plan_id == selected.plan_id()));
+    }
+    resumed.accept_all().unwrap();
+    let preview = restarted.materialize_curriculum_update(&mut resumed).unwrap();
+    assert_eq!(preview.plan_count, 5);
+    let records = preview.manifest["curriculum_records"].as_array().unwrap();
+    for id in ["REC-OLD", "REC-OLD2", "REC-OTHER"] {
+        assert!(records.iter().any(|record| record["record_id"] == id));
+    }
+    assert_eq!(preview.routes["files"], manager.routes["files"]);
+    assert!(preview.create_repositories.is_empty());
+}
+
+#[test]
+fn full_review_rejects_empty_and_misidentified_batches_before_saving() {
+    let (_temporary, manager) = fixture();
+    let selection = offline_selection(PlanKind::Curriculum, "2022版");
+    for invalid_scope in [false, true] {
+        let mut session = offline_session(PlanKind::Execution, "https://jwts.example.edu");
+        let mut plan = captured_plan(&selection);
+        if invalid_scope {
+            plan.info["source_capture"]["scope"]["pageBbh"] = json!("2026");
+        } else {
+            plan.courses.clear();
+            plan.info["source_capture"]["rows"] = json!(0);
+            plan.info["source_capture"]["pages"] = json!([0]);
+            plan.info["source_capture"]["checks"]["confirmed_empty"] = json!(true);
+        }
+        session.selections = vec![selection.clone()];
+        session.candidate = Some(CandidateSnapshot {
+            generated_at: "captured".into(), base_url: session.status.base_url.clone(), plans: vec![plan],
+        });
+        let error = manager.stage_full_capture(&mut session).unwrap_err().to_string();
+        assert!(error.contains(if invalid_scope { "pageBbh" } else { "全部为空" }));
+        assert!(manager.curriculum_reviews().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn full_batch_requires_exactly_one_outcome_per_selected_plan() {
+    let (_temporary, manager) = fixture();
+    let base = "https://jwts.example.edu";
+    let old = offline_selection(PlanKind::Curriculum, "2012版");
+    let future = offline_selection(PlanKind::Execution, "2027");
+    let missing = offline_selection(PlanKind::Execution, "2002");
+    for (ids, message) in [
+        (BTreeSet::new(), "缺少所选计划"),
+        (BTreeSet::from([old.plan_id(), future.plan_id()]), "额外范围"),
+        (BTreeSet::from([missing.plan_id()]), "空表不在所选范围"),
+    ] {
+        let mut session = offline_session(PlanKind::Execution, base);
+        let captured = CandidateSnapshot {
+            generated_at: "captured".into(), base_url: base.into(), plans: vec![captured_plan(&old)],
+        };
+        let error = manager.stage_full_snapshot(
+            &mut session, vec![old.clone(), future.clone()], captured, ids,
+        ).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+        assert!(manager.curriculum_reviews().unwrap().is_empty());
+    }
 }

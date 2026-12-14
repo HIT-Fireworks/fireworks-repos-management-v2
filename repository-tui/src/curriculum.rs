@@ -561,6 +561,9 @@ fn validate_candidate_transition(
         let Some(before) = current_index.get(plan.plan_id.as_str()).copied() else {
             continue;
         };
+        if !before.courses.is_empty() && plan.courses.is_empty() {
+            bail!("课程表为空，不能据此移出历史课程：{}", plan.plan_id)
+        }
         let before_info = canonical_metadata(&before.info);
         let after_info = canonical_metadata(&plan.info);
         let removes_metadata = semantic_removal(&before_info, &after_info);
@@ -766,6 +769,12 @@ fn course_identity(course: &Value) -> String {
 }
 
 pub(crate) fn canonical_course(course: &Value) -> Value {
+    let mut value = strip_repository_fields(course);
+    normalize_teaching_values(&mut value);
+    value
+}
+
+fn strip_repository_fields(course: &Value) -> Value {
     let mut value = course.clone();
     if let Some(object) = value.as_object_mut() {
         for key in [
@@ -810,10 +819,6 @@ pub(crate) fn canonical_course(course: &Value) -> Value {
     value
 }
 
-fn strip_repository_fields(record: &Value) -> Value {
-    canonical_course(record)
-}
-
 fn canonical_metadata(info: &Value) -> Value {
     let mut value = info.clone();
     if let Some(object) = value.as_object_mut() {
@@ -845,6 +850,19 @@ fn canonical_metadata(info: &Value) -> Value {
             }
             object.remove(alias);
         }
+        // The catalog may prefix the school label with its own department code.
+        // Only strip a matching prefix on this comparison copy, never on the source.
+        if let (Some(code), Some(name)) = (
+            object.get("department_code").and_then(Value::as_str),
+            object.get("school_name").and_then(Value::as_str),
+        ) {
+            if let Some((prefix, label)) = name.strip_prefix('[').and_then(|s| s.split_once(']')) {
+                let label = label.trim_start();
+                if !code.is_empty() && prefix == code && !label.is_empty() {
+                    object.insert("school_name".into(), json!(label));
+                }
+            }
+        }
         let kind = if execution { "execution" } else { "curriculum" };
         if object
             .get("plan_id")
@@ -859,6 +877,7 @@ fn canonical_metadata(info: &Value) -> Value {
         }
     }
     strip_nested_provenance(&mut value);
+    normalize_teaching_values(&mut value);
     value
 }
 
@@ -869,6 +888,8 @@ fn strip_nested_provenance(value: &mut Value) {
                 "source_capture",
                 "source_path",
                 "source_url",
+                "base_url",
+                "capture_url",
                 "fetched_at",
                 "generated_at",
                 "captured_at",
@@ -884,6 +905,22 @@ fn strip_nested_provenance(value: &mut Value) {
                 strip_nested_provenance(child);
             }
         }
+        _ => {}
+    }
+}
+
+// Normalize only comparison copies. Never reinterpret strings (including course codes)
+// or round a fractional credit to match an integer.
+fn normalize_teaching_values(value: &mut Value) {
+    match value {
+        Value::Number(n) if n.is_f64() => {
+            let x = n.as_f64().expect("JSON float");
+            if x.fract() == 0.0 && x.abs() <= 9_007_199_254_740_991.0 {
+                *n = (x as i64).into();
+            }
+        }
+        Value::Object(fields) => fields.values_mut().for_each(normalize_teaching_values),
+        Value::Array(items) => items.iter_mut().for_each(normalize_teaching_values),
         _ => {}
     }
 }
@@ -1524,7 +1561,50 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_capture_cannot_turn_absence_into_removal_but_complete_empty_can() {
+    fn only_the_matching_department_prefix_is_incidental() {
+        let mut old = curriculum_plan(vec![course(Some("A1"), "课程甲", 1, "秋")]);
+        old.plan_id = "hit:2024%E7%89%88:52:0809".into();
+        old.info["plan_id"] = json!(old.plan_id);
+        old.info["department_code"] = json!("52");
+        old.info["school_name"] = json!("未来技术学院");
+        let mut new = old.clone();
+        new.info["school_name"] = json!("[52] 未来技术学院");
+        new.courses[0]["credit"] = json!(1.0);
+        let before = snapshot(old, "old");
+        let diff = diff_snapshots(before.clone(), snapshot(new.clone(), "new")).unwrap();
+        assert!(diff.changes.is_empty());
+        assert_eq!(diff.candidate.plans[0].info["school_name"], "[52] 未来技术学院");
+        for label in ["[53]未来技术学院", "[52]不同学院"] {
+            new.info["school_name"] = json!(label);
+            let diff = diff_snapshots(before.clone(), snapshot(new.clone(), "new")).unwrap();
+            assert_eq!(diff.changes.len(), 1);
+            assert_eq!(diff.changes[0].change_type, ChangeType::PlanMetadata);
+        }
+    }
+
+    #[test]
+    fn capture_format_does_not_change_teaching_facts_or_hide_real_credit_changes() {
+        let mut old = execution_plan("2012", vec![course(Some("001"), "课程甲", 1, "秋")], Some(true));
+        old.info["requirements"] = json!([{"credits": 1, "source_url": "old"}]);
+        let mut new = old.clone();
+        new.info["requirements"] = json!([{"credits": 1.0, "source_url": "new"}]);
+        new.info["captured_at"] = json!("later");
+        new.courses[0]["credit"] = json!(1.0);
+        new.courses[0]["source_url"] = json!("new");
+        let before = snapshot(old, "old");
+        let diff = diff_snapshots(before.clone(), snapshot(new.clone(), "new")).unwrap();
+        assert!(diff.changes.is_empty());
+        assert!(diff.candidate.plans[0].courses[0]["credit"].is_f64());
+        assert_ne!(diff.source_identity["current"], diff.source_identity["candidate"]);
+        new.courses[0]["credit"] = json!(1.5);
+        let diff = diff_snapshots(before, snapshot(new, "new")).unwrap();
+        assert_eq!(diff.changes.len(), 1);
+        assert_eq!(diff.changes[0].course_code.as_deref(), Some("001"));
+        assert_eq!(diff.changes[0].after.as_ref().unwrap()["credit"], 1.5);
+    }
+
+    #[test]
+    fn empty_plan_never_removes_historical_courses_even_with_complete_paging() {
         let current = snapshot(
             execution_plan(
                 "2024",
@@ -1543,14 +1623,12 @@ mod tests {
             snapshot(execution_plan("2024", vec![], None), "after")
         )
         .is_err());
-        let diff = diff_snapshots(
+        let error = diff_snapshots(
             current,
             snapshot(execution_plan("2024", vec![], Some(true)), "after"),
         )
-        .unwrap();
-        let removed = course_changes(&diff)[0];
-        assert!(removed.explanation.contains("本次查询未返回"));
-        assert!(removed.explanation.contains("不等于学校取消课程"));
+        .unwrap_err();
+        assert!(error.to_string().contains("不能据此移出历史课程"));
     }
 
     #[test]

@@ -30,15 +30,15 @@ description: 管理 HIT-Fireworks 完整仓库生命周期，包括从 HIT 本�
 
 生产运行时默认使用 `http://jwts-hit-edu-cn.ivpn.hit.edu.cn:1080`：
 
-1. Cookie 仅存在 `UpdateSession` 内存，离开更新向导即释放，不写盘、不进日志；
-2. GET `/pyfa/queryPykc` 读取年级和院系；
-3. POST `/pub/queryYxzyList_bbh` 读取专业；
-4. POST `/pyfa/queryPykc` 分页抓取课程；
+1. 从“从教务系统更新数据”进入，默认选择全量更新，确认后由学校专用窗口认证。旧年级到大二、大三仍会调整，不能只抓最新一级；
+2. 管理器和原生采集器共用 `JwtsClient::full_selections()` 的目录枚举逻辑，按本轮实时目录遍历全部学院、专业、培养方案版本与执行计划入学年级；
+3. 方案用 `pageBbh`，执行计划用 `pageNj`。同轮共享执行目录及分年级专业列表，只用无歧义的官方全名补充方案标签。定向诊断须明确选择，不得记作全量；
+4. 按稳定计划身份对比新旧并集，只更新真实教学变化。采集时间、入口 URL 和相等数值写法不算变化。空课表和未核实历史保留，网络或解析失败中止本批；
 5. 识别 401/403、登录重定向、ATrust 和统一身份认证页面；
 6. staging 与生产状态同盘，完整校验后才生成差异；
 7. duplicate 和无代码课程按 occurrence 对齐，不折叠；
 8. 每项变化选择接受或保留现状，支持批量；
-9. 物化后增量重建 plans/records/descriptors/indexes/topology/routes；
+9. 审阅后交 Registry 自动分类，按受影响计划和新旧课号并集检查历年安排、漂移门禁与同批产物，再由管理端导入读回；
 10. 先同步 Registry 和远端仓库并验证，最后原子切换本地三文件。
 
 ## 增量映射规则
@@ -75,7 +75,7 @@ indexes/pending-course-code.json
 
 关键接口：
 
-- `begin_curriculum_update` / `update_majors` / `stage_curriculum_update`；
+- 默认使用 `JwtsClient::full_selections` 和 `fetch_plan`；`begin_curriculum_update` / `update_majors` / `stage_curriculum_update` 用于定向诊断；
 - `UpdateSession::set_decision` / `accept_all` / `reject_all`；
 - `materialize_curriculum_update`；
 - `plan_remote_sync` / `execute_remote_sync` / `verify_remote_sync`；

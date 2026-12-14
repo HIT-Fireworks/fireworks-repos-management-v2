@@ -197,6 +197,11 @@ pub struct CurriculumUpdateStatus {
     pub stage: String,
     pub message: String,
     pub base_url: String,
+    /// Both live catalogs were enumerated and every listed plan returned a known outcome.
+    #[serde(default)]
+    pub full_catalog_complete: bool,
+    #[serde(default)]
+    pub confirmed_empty_plan_ids: BTreeSet<String>,
     pub candidate_plan_count: usize,
     pub candidate_record_count: usize,
     pub change_count: usize,
@@ -310,8 +315,16 @@ impl UpdateSession {
         kind: crate::jwts::PlanKind,
     ) -> Result<Self> {
         let catalog = client.catalog(kind)?;
+        Ok(Self::connected(client, kind, catalog))
+    }
+
+    fn connected(
+        client: crate::jwts::JwtsClient,
+        kind: crate::jwts::PlanKind,
+        catalog: crate::jwts::CurriculumCatalog,
+    ) -> Self {
         let base_url = client.base_url().to_string();
-        Ok(Self {
+        Self {
             client: Some(client),
             kind,
             catalog,
@@ -327,7 +340,47 @@ impl UpdateSession {
                 updated_at: now(),
                 ..CurriculumUpdateStatus::default()
             },
-        })
+        }
+    }
+
+    /// Capture off the UI thread. Do not offer a partial review on request failure.
+    pub(crate) fn capture_full(
+        client: crate::jwts::JwtsClient,
+        mut progress: impl FnMut(String) -> Result<()>,
+    ) -> Result<Self> {
+        let selections = client.full_selections_with(|kind, grade, college| {
+            progress(format!("读取{}目录：{grade} · {college}", kind.label()))
+        })?;
+        let kind = selections.first().map(|s| s.kind).unwrap_or_default();
+        let mut plans = Vec::with_capacity(selections.len());
+        let mut empty = BTreeSet::new();
+        for (index, selection) in selections.iter().enumerate() {
+            progress(format!("核对计划 {}/{} · {} · {} · {}", index + 1,
+                selections.len(), selection.kind.label(), selection.grade, selection.major_name))?;
+            match client.fetch_plan_if_nonempty(selection)
+                .with_context(|| format!("{} 读取失败，本批未提交", selection.plan_id()))? {
+                Some(plan) => plans.push(plan),
+                None => { empty.insert(selection.plan_id()); }
+            }
+        }
+        progress("正在对照历史计划和本次结果……".into())?;
+        let mut session = Self::connected(client, kind, Default::default());
+        session.client = None;
+        session.status.full_catalog_complete = true;
+        session.status.confirmed_empty_plan_ids = empty;
+        session.selections = selections;
+        if plans.is_empty() {
+            session.status.stage = "empty".into();
+            session.status.message = format!("目录查询完成：{} 份计划，确认空表 {} 份，无可导入候选。保留全部历史记录。",
+                session.selections.len(), session.status.confirmed_empty_plan_ids.len());
+            return Ok(session);
+        }
+        session.candidate = Some(crate::jwts::CandidateSnapshot {
+            generated_at: now(),
+            base_url: session.status.base_url.clone(),
+            plans,
+        });
+        Ok(session)
     }
 
     pub fn change(&self, index: usize) -> Option<&crate::curriculum::CurriculumChange> {
@@ -530,23 +583,25 @@ impl Manager {
         selections: Vec<crate::jwts::CrawlSelection>,
     ) -> Result<()> {
         self.require_current_workspace()?;
-        validate_crawl_selections(session, &selections)?;
+        validate_crawl_selections(&selections, Some(session.kind))?;
         let client = session
             .client
             .as_ref()
             .context("恢复的审阅任务不能重新抓取，请新建更新任务")?;
         let mut plans = Vec::with_capacity(selections.len());
+        let mut empty = BTreeSet::new();
         for selection in &selections {
-            let plan = client.fetch_plan(selection)?;
-            validate_captured_plan(&plan, selection)?;
-            plans.push(plan);
+            match client.fetch_plan_if_nonempty(selection)? {
+                Some(plan) => plans.push(plan),
+                None => { empty.insert(selection.plan_id()); }
+            }
         }
         let captured = crate::jwts::CandidateSnapshot {
             generated_at: now(),
             base_url: client.base_url().to_string(),
             plans,
         };
-        self.stage_curriculum_snapshot(session, selections, captured)
+        self.stage_snapshot(session, selections, captured, false, empty)
     }
 
     pub fn stage_curriculum_snapshot(
@@ -555,8 +610,38 @@ impl Manager {
         selections: Vec<crate::jwts::CrawlSelection>,
         captured: crate::jwts::CandidateSnapshot,
     ) -> Result<()> {
+        self.stage_snapshot(session, selections, captured, false, BTreeSet::new())
+    }
+
+    pub(crate) fn stage_full_capture(&self, session: &mut UpdateSession) -> Result<()> {
+        let captured = session.candidate.take().context("缺少本轮实时目录结果")?;
+        let selections = std::mem::take(&mut session.selections);
+        let empty = std::mem::take(&mut session.status.confirmed_empty_plan_ids);
+        self.stage_full_snapshot(session, selections, captured, empty)
+    }
+
+    /// Stage one complete live directory against one baseline. Each selected identity
+    /// must have exactly one outcome: a checked nonempty plan or a confirmed empty table.
+    pub fn stage_full_snapshot(
+        &self,
+        session: &mut UpdateSession,
+        selections: Vec<crate::jwts::CrawlSelection>,
+        captured: crate::jwts::CandidateSnapshot,
+        confirmed_empty_plan_ids: BTreeSet<String>,
+    ) -> Result<()> {
+        self.stage_snapshot(session, selections, captured, true, confirmed_empty_plan_ids)
+    }
+
+    fn stage_snapshot(
+        &self,
+        session: &mut UpdateSession,
+        mut selections: Vec<crate::jwts::CrawlSelection>,
+        mut captured: crate::jwts::CandidateSnapshot,
+        full: bool,
+        mut empty: BTreeSet<String>,
+    ) -> Result<()> {
         self.require_current_workspace()?;
-        validate_crawl_selections(session, &selections)?;
+        validate_crawl_selections(&selections, (!full).then_some(session.kind))?;
         validate_snapshot_source(&captured.base_url, &session.status.base_url)?;
         if captured.generated_at.trim().is_empty() {
             bail!("候选快照缺少真实采集时间")
@@ -567,6 +652,9 @@ impl Manager {
             .map(|selection| (selection.plan_id(), selection))
             .collect::<BTreeMap<_, _>>();
         let mut captured_ids = BTreeSet::new();
+        for id in &empty {
+            selected.remove(id).context("空表不在所选范围内")?;
+        }
         for plan in &captured.plans {
             if !captured_ids.insert(plan.plan_id.clone()) {
                 bail!("候选快照包含重复计划：{}", plan.plan_id)
@@ -575,6 +663,14 @@ impl Manager {
                 bail!("候选快照包含未选择的额外范围：{}", plan.plan_id)
             };
             validate_captured_plan(plan, selection)?;
+            let zero_rows = plan.info.pointer("/source_capture/rows").and_then(Value::as_u64) == Some(0);
+            let confirmed = plan.info.pointer("/source_capture/checks/confirmed_empty").and_then(Value::as_bool);
+            if plan.courses.is_empty() || zero_rows || confirmed == Some(true) {
+                if !plan.courses.is_empty() || !zero_rows || confirmed != Some(true) {
+                    bail!("课程表与空表确认依据不一致：{}", plan.plan_id)
+                }
+                empty.insert(plan.plan_id.clone());
+            }
         }
         if !selected.is_empty() {
             bail!(
@@ -582,7 +678,18 @@ impl Manager {
                 selected.keys().cloned().collect::<Vec<_>>().join("、")
             )
         }
+        // An empty response proves neither cancellation nor removal. Keep its old
+        // records and do not count that scope as reviewed, even after a restart.
+        if !empty.is_empty() {
+            captured.plans.retain(|plan| !empty.contains(&plan.plan_id));
+            selections.retain(|selection| !empty.contains(&selection.plan_id()));
+            if selections.is_empty() {
+                bail!("本次课程表全部为空，已保留原数据，不能确认无变化")
+            }
+        }
 
+        let candidate_plan_count = captured.plans.len();
+        let candidate_record_count = captured.plans.iter().map(|plan| plan.courses.len()).sum();
         let baseline = crate::curriculum::baseline_snapshot(&self.manifest)?;
         let selection_by_id = selections
             .iter()
@@ -604,32 +711,36 @@ impl Manager {
             })
             .collect::<Vec<_>>();
         let mut replaced = BTreeSet::new();
-        for (selection, plan) in &mut fetched {
-            let mut matches = baseline
-                .plans
-                .iter()
-                .filter(|existing| {
-                    existing.plan_id == plan.plan_id
-                        || plan_matches_selection(&existing.info, selection)
-                })
-                .map(|existing| existing.plan_id.clone())
-                .collect::<Vec<_>>();
-            matches.sort();
-            matches.dedup();
-            if matches.len() > 1 {
-                bail!(
-                    "当前数据中有多个同范围旧方案，无法安全替换：{}",
-                    plan.plan_id
-                )
+        let mut by_scope = HashMap::with_capacity(baseline.plans.len());
+        let mut by_id = HashSet::with_capacity(baseline.plans.len());
+        for existing in &baseline.plans {
+            by_id.insert(existing.plan_id.as_str());
+            if let Some(scope) = plan_scope(&existing.info) {
+                by_scope.entry(scope).and_modify(|id| *id = None)
+                    .or_insert(Some(existing.plan_id.as_str()));
             }
-            if let Some(existing_id) = matches.first() {
-                plan.plan_id = existing_id.clone();
-                plan.info["plan_id"] = json!(existing_id);
+        }
+        for (selection, plan) in &mut fetched {
+            let key = selection_scope(selection);
+            let existing_id = match by_scope.get(&key) {
+                Some(None) => bail!("当前数据中有多个同范围旧方案，无法安全替换：{}", plan.plan_id),
+                Some(Some(id)) if *id != plan.plan_id && by_id.contains(plan.plan_id.as_str()) => {
+                    bail!("计划编号与旧范围不一致：{}", plan.plan_id)
+                }
+                Some(Some(id)) => *id,
+                None if by_id.contains(plan.plan_id.as_str()) => plan.plan_id.as_str(),
+                None => continue,
+            };
+            if !replaced.insert(existing_id.to_string()) {
+                bail!("本批重复替换旧计划：{existing_id}")
+            }
+            if plan.plan_id != existing_id {
+                plan.plan_id = existing_id.to_string();
+                plan.info["plan_id"] = json!(plan.plan_id);
                 if let Some(info) = plan.info.as_object_mut() {
                     info.remove("plan_ID");
                 }
             }
-            replaced.extend(matches);
         }
         let mut plans = baseline
             .plans
@@ -647,6 +758,14 @@ impl Manager {
         self.require_current_workspace()?;
         crate::curriculum::validate_snapshot(&candidate)?;
         let diff = crate::curriculum::diff_snapshots(baseline, candidate.clone())?;
+        let retained = diff.candidate.plans.len() - selections.len();
+        let message = if full {
+            format!("目录完成 {} 份：非空 {} 份，空表 {} 份；沿用 {} 份未核实旧计划，教学变化 {} 条",
+                selections.len() + empty.len(), selections.len(), empty.len(), retained, diff.changes.len())
+        } else {
+            format!("定向诊断：核对 {} 份，空表 {} 份，沿用 {} 份未选计划，请审阅差异",
+                selections.len(), empty.len(), retained)
+        };
         session.selections = selections;
         session.candidate = Some(candidate);
         session.decisions = crate::curriculum::DecisionSet {
@@ -656,15 +775,12 @@ impl Manager {
         session.assignments.clear();
         session.status = CurriculumUpdateStatus {
             stage: "review".to_string(),
-            message: "已抓取完整候选数据，请逐条审阅教学差异".to_string(),
+            message,
             base_url: session.status.base_url.clone(),
-            candidate_plan_count: diff.candidate.plans.len(),
-            candidate_record_count: diff
-                .candidate
-                .plans
-                .iter()
-                .map(|plan| plan.courses.len())
-                .sum(),
+            full_catalog_complete: full,
+            confirmed_empty_plan_ids: empty,
+            candidate_plan_count,
+            candidate_record_count,
             change_count: diff.changes.len(),
             pending_decision_count: diff.changes.len(),
             updated_at: now(),
@@ -849,6 +965,7 @@ impl Manager {
         let baseline_identity = canonical_sha256(&serde_json::to_value(&baseline)?);
         let mut plans = baseline.plans.into_iter()
             .map(|plan| (plan.plan_id.clone(), plan)).collect::<BTreeMap<_, _>>();
+        let coverage = review_coverage(&plans, sessions);
         let mut touched = BTreeSet::new();
         let mut assignments = BTreeMap::new();
         let mut reviewed = Vec::with_capacity(sessions.len());
@@ -883,6 +1000,7 @@ impl Manager {
             plans: plans.into_values().collect(),
         };
         let mut preview = self.rebuild_from_snapshot(&snapshot, &assignments)?;
+        preview.summary_lines.insert(0, coverage.clone());
         for (session, result) in sessions.iter().zip(&reviewed) {
             append_curriculum_history(&mut preview.manifest, session.diff.as_ref().unwrap(),
                 &session.decisions, &session.assignments, result)?;
@@ -890,7 +1008,7 @@ impl Manager {
         finalize_repository_preview(&mut preview, &self.workspace_identity())?;
         for session in sessions {
             session.status.stage = "preview".to_string();
-            session.status.message = "已生成完整联合预览，确认后才会连接远端".to_string();
+            session.status.message = coverage.clone();
             session.status.pending_decision_count = 0;
             session.status.updated_at = now();
             self.save_curriculum_review(session)?;
@@ -926,7 +1044,7 @@ impl Manager {
             "schema_version":1,
             "review_id":review_id,
             "kind":session.kind,
-            "title":review_title(diff, session.kind),
+            "title":review_title(diff, session),
             "updated_at":session.status.updated_at,
             "completed":completed,
             "workspace_baseline":self.workspace_identity(),
@@ -3599,6 +3717,30 @@ impl Manager {
     }
 }
 
+// A merged candidate includes untouched plans. Only the submitted review scopes
+// can count towards coverage of the baseline, even when their contents match.
+fn review_coverage(
+    baseline: &BTreeMap<String, crate::jwts::CandidatePlan>,
+    sessions: &[UpdateSession],
+) -> String {
+    let mut reviewed = BTreeSet::new();
+    for selection in sessions.iter().flat_map(|session| &session.selections) {
+        let plan = baseline.get(&selection.plan_id()).or_else(|| {
+            baseline.values().find(|plan| plan_matches_selection(&plan.info, selection))
+        });
+        if let Some(plan) = plan {
+            reviewed.insert(plan.plan_id.as_str());
+        }
+    }
+    let missing = baseline.len() - reviewed.len();
+    if missing == 0 {
+        format!("基线共 {} 份计划，未核对 0 份；仍需核对当期完整目录", baseline.len())
+    } else {
+        format!("局部审阅：基线 {} 份计划中本批核对 {} 份，未核对 {} 份，不能认定全年级无变化",
+            baseline.len(), reviewed.len(), missing)
+    }
+}
+
 fn reviewed_snapshot(session: &UpdateSession) -> Result<crate::jwts::CandidateSnapshot> {
     let diff = session.diff.as_ref().context("尚未生成教务差异")?;
     let snapshot = crate::curriculum::materialize(diff, &session.decisions)?;
@@ -3607,8 +3749,8 @@ fn reviewed_snapshot(session: &UpdateSession) -> Result<crate::jwts::CandidateSn
 }
 
 fn validate_crawl_selections(
-    session: &UpdateSession,
     selections: &[crate::jwts::CrawlSelection],
+    expected: Option<crate::jwts::PlanKind>,
 ) -> Result<()> {
     if selections.is_empty() {
         bail!("请至少选择一个专业")
@@ -3622,7 +3764,7 @@ fn validate_crawl_selections(
     }
     if selections
         .iter()
-        .any(|selection| selection.kind != session.kind)
+        .any(|selection| expected.is_some_and(|kind| selection.kind != kind))
     {
         bail!("选择的培养来源与当前任务不一致")
     }
@@ -3653,32 +3795,30 @@ fn validate_snapshot_source(captured: &str, expected: &str) -> Result<()> {
     Ok(())
 }
 
+type PlanScope = (bool, String, String, String);
+
+fn selection_scope(selection: &crate::jwts::CrawlSelection) -> PlanScope {
+    (selection.kind == crate::jwts::PlanKind::Execution, normalize(&selection.grade),
+        normalize(&selection.college_code), normalize(&selection.major_code))
+}
+
+fn plan_scope(info: &Value) -> Option<PlanScope> {
+    let execution = match string_field(info, "source_kind") {
+        "execution" => true,
+        "curriculum" => false,
+        "" if !string_field(info, "plan_id").starts_with("hit:execution:") => false,
+        _ => return None,
+    };
+    let grade = string_field(info, if execution { "entry_cohort" } else { "plan_version" });
+    if grade.is_empty() {
+        return None;
+    }
+    Some((execution, normalize(grade), normalize(string_field(info, "department_code")),
+        normalize(string_field(info, "major_code"))))
+}
+
 fn plan_matches_selection(info: &Value, selection: &crate::jwts::CrawlSelection) -> bool {
-    let source = string_field(info, "source_kind");
-    let expected_source = match selection.kind {
-        crate::jwts::PlanKind::Curriculum => "curriculum",
-        crate::jwts::PlanKind::Execution => "execution",
-    };
-    let source_matches = if source.is_empty() {
-        selection.kind == crate::jwts::PlanKind::Curriculum
-            && !string_field(info, "plan_id").starts_with("hit:execution:")
-    } else {
-        source == expected_source
-    };
-    if !source_matches
-        || normalize(string_field(info, "department_code")) != normalize(&selection.college_code)
-        || normalize(string_field(info, "major_code")) != normalize(&selection.major_code)
-    {
-        return false;
-    }
-    match selection.kind {
-        crate::jwts::PlanKind::Curriculum => {
-            normalize(string_field(info, "plan_version")) == normalize(&selection.grade)
-        }
-        crate::jwts::PlanKind::Execution => {
-            normalize(string_field(info, "entry_cohort")) == normalize(&selection.grade)
-        }
-    }
+    plan_scope(info).is_some_and(|scope| scope == selection_scope(selection))
 }
 
 fn validate_captured_plan(
@@ -4028,16 +4168,18 @@ fn validate_review_session(
     Ok(())
 }
 
-fn review_title(diff: &crate::curriculum::CurriculumDiff, kind: crate::jwts::PlanKind) -> String {
+fn review_title(diff: &crate::curriculum::CurriculumDiff, session: &UpdateSession) -> String {
+    let kind = session.kind;
+    if session.status.full_catalog_complete {
+        return format!("培养方案及执行教学计划：非空 {} 份、空表 {} 份，{} 条变化",
+            session.selections.len(), session.status.confirmed_empty_plan_ids.len(), diff.changes.len());
+    }
+    let changed: HashSet<_> = diff.changes.iter().map(|c| c.plan_id.as_str()).collect();
     let scopes = diff
         .candidate
         .plans
         .iter()
-        .filter(|plan| {
-            diff.current.plans.iter().all(|old| {
-                old.plan_id != plan.plan_id || old.info != plan.info || old.courses != plan.courses
-            })
-        })
+        .filter(|plan| changed.contains(plan.plan_id.as_str()))
         .map(|plan| {
             let name = normalized_value(plan.info.get("major_full_name"));
             if name.is_empty() {

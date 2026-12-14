@@ -511,6 +511,63 @@ fn real_major_array_and_malformed_rows_have_distinct_outcomes() {
     assert!(super::parse::parse_module_tree(r#"[{"id":"M1","pId":"M2","idd":"0","name":"循环"},{"id":"M2","pId":"M1","idd":"0","name":"循环"}]"#).is_err());
 }
 
+const EXEC_CATALOG: &str = "<select id='pageNj'><option value='2012'>2012</option><option value='2026'>2026</option></select><select id='pageYxdm'><option value='01'>学院甲</option><option value='02'>学院乙</option></select>";
+const PLAN_CATALOG: &str = "<select id='pageBbh'><option value='V08'>旧版</option><option value='V24'>新版</option></select><select id='pageYxdm'><option value='01'>学院甲</option></select>";
+
+#[test]
+fn full_selections_share_cohorts_across_versions_and_preserve_ambiguity() {
+    let legacy = r#"{"pageZydm":["A","B"],"pageZymc":["甲","乙"]}"#;
+    let (base, calls, thread) = server(vec![
+        http(200, EXEC_CATALOG), http(200, PLAN_CATALOG),
+        http(200, r#"{"pageZydm":["A","B"],"pageZymc":["甲【本】","乙旧"]}"#),
+        http(200, r#"{"pageZydm":["B"],"pageZymc":["乙新"]}"#),
+        http(200, "[]"),
+        http(200, r#"{"pageZydm":["A"],"pageZymc":["不同学院"]}"#),
+        http(200, legacy), http(200, legacy),
+    ]);
+    let rows = JwtsClient::new(&base, "S=test").unwrap().full_selections().unwrap();
+    thread.join().unwrap();
+    let plans: std::collections::BTreeMap<_, _> = rows.iter()
+        .map(|s| (s.plan_id(), s.major_name.as_str())).collect();
+    assert_eq!(rows.len(), 8);
+    assert_eq!(plans.len(), 8);
+    assert_eq!(plans["hit:execution:2012:01:A"], "甲【本】");
+    assert_eq!(plans["hit:execution:2026:02:A"], "不同学院");
+    for version in ["V08", "V24"] {
+        assert_eq!(plans[&format!("hit:{version}:01:A")], "甲【本】");
+        assert_eq!(plans[&format!("hit:{version}:01:B")], "乙");
+    }
+    let requests = calls.lock();
+    assert_eq!(requests.iter().filter(|r| r.starts_with("GET ")).count(), 2);
+    for (path, scopes) in [
+        ("queryYxzyList_x", vec!["01&nj=2012", "01&nj=2026", "02&nj=2012", "02&nj=2026"]),
+        ("queryYxzyList_bbh", vec!["01&nj=V08", "01&nj=V24"]),
+    ] {
+        for scope in scopes {
+            assert_eq!(requests.iter().filter(|r| r.contains(path) && r.ends_with(scope)).count(), 1);
+        }
+    }
+}
+
+#[test]
+fn full_selections_distinguish_empty_scopes_from_broken_catalogs() {
+    let (base, _, thread) = server(vec![http(200, EXEC_CATALOG), http(200, PLAN_CATALOG)]
+        .into_iter().chain((0..6).map(|_| http(200, "[]"))).collect());
+    let rows = JwtsClient::new(&base, "S=test").unwrap().full_selections().unwrap();
+    thread.join().unwrap();
+    assert!(rows.is_empty());
+    for failure in [http(503, ""), http(200, "{}") ] {
+        let (base, _, thread) = server(vec![http(200, EXEC_CATALOG), http(200, PLAN_CATALOG), failure]);
+        let result = JwtsClient::new(&base, "S=test").unwrap().full_selections();
+        thread.join().unwrap();
+        assert!(result.is_err());
+    }
+    let (base, _, thread) = server(vec![http(200, "<select id='pageNj'></select>")]);
+    let result = JwtsClient::new(&base, "S=test").unwrap().full_selections();
+    thread.join().unwrap();
+    assert!(result.unwrap_err().to_string().contains("入学年级"));
+}
+
 #[test]
 fn empty_major_scopes_are_distinct_from_malformed_responses() {
     for kind in [PlanKind::Curriculum, PlanKind::Execution] {
@@ -602,4 +659,54 @@ fn direction_placeholder_roots_resolve_only_their_own_modules() {
     assert_eq!(super::parse::module_requests(&nodes), vec![("100002153".into(), "06111".into())]);
     let wrong_direction = r#"[{"id":"0","pId":"-2","idd":"0","name":"无"},{"id":"M1","pId":"06111","idd":"06111","name":"模块"}]"#;
     assert!(super::parse::parse_module_tree(wrong_direction).is_err());
+}
+
+#[test]
+fn full_capture_continues_after_empty_tables_and_never_imports_a_failure() {
+    let execution = "<select id='pageNj'><option value='2027'>2027</option></select><select id='pageYxdm'><option value='52'>[52]未来技术学院</option></select>";
+    let curriculum = "<select id='pageBbh'><option value='2012版'>2012版</option><option value='2022级执行培养方案'>2022级执行培养方案</option></select><select id='pageYxdm'><option value='52'>[52]未来技术学院</option></select>";
+    let majors = r#"[{"pageZydm":"52188","pageZymc":"专业甲"}]"#;
+    let empty = table(&["课程代码", "课程名称"], &[], None);
+    let courses = table(&["课程代码", "课程名称"], &[vec!["A1".into(), "课程甲".into()]], None);
+    for (case, last) in [
+        ("nonempty", http(200, &courses)),
+        ("all_empty", http(200, &empty)),
+        ("malformed", http(200, "<html>无课程表</html>")),
+        ("unavailable", http(503, "")),
+    ] {
+        let (base, calls, worker) = server(vec![
+            http(200, execution), http(200, curriculum),
+            http(200, majors), http(200, majors), http(200, majors),
+            http(200, &empty), http(200, &empty), last,
+        ]);
+        let client = JwtsClient::new(&base, "S=test").unwrap();
+        let result = crate::state::UpdateSession::capture_full(client, |_| Ok(()));
+        worker.join().unwrap();
+        let requests = calls.lock();
+        assert!(requests[5].contains("pageNj=2027"));
+        assert!(requests[6..].iter().all(|req| req.contains("pageBbh=") && !req.contains("pageNj=")));
+        if matches!(case, "malformed" | "unavailable") {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("读取失败"));
+            assert!(error.root_cause().to_string().contains(if case == "malformed" { "表头" } else { "503" }));
+            continue;
+        }
+        let session = result.unwrap();
+        assert!(session.status.full_catalog_complete);
+        assert_eq!(session.selections.len(), 3);
+        let ids = &session.status.confirmed_empty_plan_ids;
+        assert!(ids.contains("hit:execution:2027:52:52188"));
+        assert!(ids.contains(&session.selections[1].plan_id()));
+        if case == "all_empty" {
+            assert_eq!(ids.len(), 3);
+            assert!(session.candidate.is_none());
+        } else {
+            assert_eq!(ids.len(), 2);
+            let captured = session.candidate.unwrap();
+            assert_eq!(captured.plans.len(), 1);
+            assert_eq!(captured.plans[0].info["plan_version"], "2022级执行培养方案");
+            assert_eq!(captured.plans[0].info["school_name"], "[52]未来技术学院");
+            assert_eq!(captured.plans[0].courses[0]["course_code"], "A1");
+        }
+    }
 }

@@ -174,43 +174,119 @@ impl JwtsClient {
         college_code: &str,
         grade: &str,
     ) -> Result<Vec<CatalogOption>> {
-        match kind {
-            PlanKind::Execution => {
-                let scope = [("yxdm", college_code), ("nj", grade)];
-                let value = self.request_json(Method::POST, "/pub/queryYxzyList_x", &scope, &[])?;
-                parse::parse_major_response(&value, true)
+        let majors = self.major_options(kind, college_code, grade)?;
+        if kind == PlanKind::Execution || majors.is_empty() {
+            return Ok(majors);
+        }
+        let execution = self.catalog(PlanKind::Execution)?;
+        let mut official = Vec::new();
+        for cohort in execution.grades {
+            official.extend(self.major_options(PlanKind::Execution, college_code, &cohort.code)?);
+        }
+        parse::merge_major_labels(majors, official)
+    }
+
+    fn major_options(
+        &self,
+        kind: PlanKind,
+        college_code: &str,
+        grade: &str,
+    ) -> Result<Vec<CatalogOption>> {
+        let path = match kind {
+            PlanKind::Execution => "/pub/queryYxzyList_x",
+            PlanKind::Curriculum => "/pub/queryYxzyList_bbh",
+        };
+        let scope = [("yxdm", college_code), ("nj", grade)];
+        let value = self.request_json(Method::POST, path, &scope, &[])?;
+        parse::parse_major_response(&value, true)
+    }
+
+    /// Enumerate both live catalogs once. An empty major list contributes no plans;
+    /// an unreadable scope fails the whole enumeration, never a partial success.
+    pub fn full_selections(&self) -> Result<Vec<CrawlSelection>> {
+        self.full_selections_with(|_, _, _| Ok(()))
+    }
+
+    pub(crate) fn full_selections_with(
+        &self,
+        mut progress: impl FnMut(PlanKind, &str, &str) -> Result<()>,
+    ) -> Result<Vec<CrawlSelection>> {
+        let execution = self.catalog(PlanKind::Execution)?;
+        let curriculum = self.catalog(PlanKind::Curriculum)?;
+        let mut selections = Vec::new();
+        let mut official = std::collections::BTreeMap::new();
+        for college in &execution.colleges {
+            let mut labels = Vec::new();
+            for cohort in &execution.grades {
+                progress(PlanKind::Execution, &cohort.code, &college.name)?;
+                let majors = self.major_options(PlanKind::Execution, &college.code, &cohort.code)?;
+                for major in majors {
+                    selections.push(CrawlSelection {
+                        kind: PlanKind::Execution,
+                        grade: cohort.code.clone(),
+                        college_code: college.code.clone(),
+                        college_name: college.name.clone(),
+                        major_code: major.code.clone(),
+                        major_name: major.name.clone(),
+                    });
+                    labels.push(major);
+                }
             }
-            PlanKind::Curriculum => {
-                let legacy_scope = [("yxdm", college_code), ("nj", grade)];
-                let legacy =
-                    self.request_json(Method::POST, "/pub/queryYxzyList_bbh", &legacy_scope, &[])?;
-                let legacy = parse::parse_major_response(&legacy, true)?;
-                if legacy.is_empty() {
-                    return Ok(legacy);
+            official.insert(college.code.as_str(), labels);
+        }
+        for college in &curriculum.colleges {
+            // Merge all versions of this college together, without ever using a
+            // version as a cohort or creating an execution plan from a label.
+            let mut versions = Vec::new();
+            let mut legacy = Vec::new();
+            for version in &curriculum.grades {
+                progress(PlanKind::Curriculum, &version.code, &college.name)?;
+                let majors = self.major_options(PlanKind::Curriculum, &college.code, &version.code)?;
+                versions.extend(std::iter::repeat_n(&version.code, majors.len()));
+                legacy.extend(majors);
+            }
+            if legacy.is_empty() {
+                continue;
+            }
+            let labels = match official.remove(college.code.as_str()) {
+                Some(labels) => labels,
+                None => {
+                    let mut labels = Vec::new();
+                    for cohort in &execution.grades {
+                        progress(PlanKind::Execution, &cohort.code, &college.name)?;
+                        labels.extend(self.major_options(PlanKind::Execution, &college.code, &cohort.code)?);
+                    }
+                    labels
                 }
-                // A plan version is never sent as an entry cohort.  Independently enumerate the
-                // execution catalog and only enrich codes whose official label is unambiguous.
-                let execution = self.catalog(PlanKind::Execution)?;
-                let mut official = Vec::new();
-                for cohort in execution.grades {
-                    let scope = [("yxdm", college_code), ("nj", cohort.code.as_str())];
-                    let value =
-                        self.request_json(Method::POST, "/pub/queryYxzyList_x", &scope, &[])?;
-                    official.extend(parse::parse_major_response(&value, true)?);
-                }
-                parse::merge_major_labels(legacy, official)
+            };
+            let majors = parse::merge_major_labels(legacy, labels)?;
+            for (version, major) in versions.into_iter().zip(majors) {
+                selections.push(CrawlSelection {
+                    kind: PlanKind::Curriculum,
+                    grade: version.clone(),
+                    college_code: college.code.clone(),
+                    college_name: college.name.clone(),
+                    major_code: major.code,
+                    major_name: major.name,
+                });
             }
         }
+        Ok(selections)
     }
 
     pub fn fetch_plan(&self, selection: &CrawlSelection) -> Result<CandidatePlan> {
+        self.fetch_plan_if_nonempty(selection)?.context("课程表已确认为空")
+    }
+
+    /// `None` means the official main table was confirmed empty, not a failed request.
+    pub fn fetch_plan_if_nonempty(&self, selection: &CrawlSelection) -> Result<Option<CandidatePlan>> {
         match selection.kind {
             PlanKind::Curriculum => self.fetch_curriculum(selection),
             PlanKind::Execution => self.fetch_execution(selection),
         }
     }
 
-    fn fetch_curriculum(&self, selection: &CrawlSelection) -> Result<CandidatePlan> {
+    fn fetch_curriculum(&self, selection: &CrawlSelection) -> Result<Option<CandidatePlan>> {
         let base_fields = vec![
             ("pageBbh", selection.grade.as_str()),
             ("pageYxdm", selection.college_code.as_str()),
@@ -225,15 +301,14 @@ impl JwtsClient {
             &base_fields,
             "curriculum-main",
             None,
-            false,
         )?;
         if capture.courses.is_empty() {
-            bail!("培养方案课程表已确认为空；为避免误删，不生成候选方案")
+            return Ok(None);
         }
-        Ok(self.build_plan(selection, capture.courses, capture.evidence, None))
+        Ok(Some(self.build_plan(selection, capture.courses, capture.evidence, None)))
     }
 
-    fn fetch_execution(&self, selection: &CrawlSelection) -> Result<CandidatePlan> {
+    fn fetch_execution(&self, selection: &CrawlSelection) -> Result<Option<CandidatePlan>> {
         let scope = [
             ("pageNj", selection.grade.as_str()),
             ("pageYxdm", selection.college_code.as_str()),
@@ -250,8 +325,10 @@ impl JwtsClient {
             &scope,
             "execution-main",
             None,
-            true,
         )?;
+        if main.courses.is_empty() {
+            return Ok(None);
+        }
 
         let tree_body = self.request_text(Method::POST, "/zxjh/queryMkTree", &scope, &[])?;
         let module_tree = parse::parse_module_tree(&tree_body)?;
@@ -305,7 +382,6 @@ impl JwtsClient {
             &scope,
             "execution-double-degree-minor",
             None,
-            true,
         )?;
         all_courses.extend(minor.courses.iter().cloned());
         let academic_structure = json!({
@@ -315,12 +391,12 @@ impl JwtsClient {
             "notes": parse::parse_metadata_html(&notes_body),
             "double_degree_minor_requirements": {"courses":minor.courses,"metadata":minor.metadata,"source_capture":minor.evidence}
         });
-        Ok(self.build_plan(
+        Ok(Some(self.build_plan(
             selection,
             all_courses,
             main.evidence,
             Some(academic_structure),
-        ))
+        )))
     }
 
     fn build_plan(
@@ -365,7 +441,6 @@ impl JwtsClient {
         scope: &[(&str, &str)],
         source_section: &str,
         relation: Option<&Value>,
-        allow_empty: bool,
     ) -> Result<PageCapture> {
         self.fetch_pages_impl(
             endpoint,
@@ -373,7 +448,6 @@ impl JwtsClient {
             scope,
             source_section,
             relation,
-            allow_empty,
             false,
         )
     }
@@ -386,7 +460,7 @@ impl JwtsClient {
         source_section: &str,
         relation: Option<&Value>,
     ) -> Result<PageCapture> {
-        self.fetch_pages_impl(endpoint, kind, scope, source_section, relation, true, true)
+        self.fetch_pages_impl(endpoint, kind, scope, source_section, relation, true)
     }
 
     fn fetch_pages_impl(
@@ -396,7 +470,6 @@ impl JwtsClient {
         scope: &[(&str, &str)],
         source_section: &str,
         relation: Option<&Value>,
-        allow_empty: bool,
         use_query: bool,
     ) -> Result<PageCapture> {
         let first = if use_query {
@@ -407,9 +480,6 @@ impl JwtsClient {
         let first_page = parse::parse_course_html(&first, kind, source_section, relation)?;
         if first_page.courses.is_empty() && !first_page.confirmed_empty {
             bail!("课程页为空但未提供可验证的空表结构")
-        }
-        if first_page.courses.is_empty() && first_page.unpaged_courses.is_empty() && !allow_empty {
-            bail!("课程表已确认为空")
         }
         let page_count = first_page.page_count.unwrap_or(1);
         if page_count == 0 || page_count > 1000 {
