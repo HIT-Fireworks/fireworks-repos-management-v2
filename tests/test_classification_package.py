@@ -76,6 +76,25 @@ def fixture(root):
 
 
 class ClassificationPackageTests(unittest.TestCase):
+    def test_inventory_summary_can_be_absent_but_not_inconsistent(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture(root)
+            path = root / 'data/repository-manifest.no-collection.v4.json'
+            manifest = json.loads(path.read_bytes())
+            for key in ('material_file_count', 'material_bytes'):
+                del manifest['summary'][key]
+            write_json(path, manifest)
+            result = PACKAGE.registry.validate(root)
+            self.assertEqual((result['material_file_count'], result['material_bytes']), (0, 0))
+            for key in ('material_file_count', 'material_bytes'):
+                with self.subTest(key=key):
+                    manifest['summary'][key] = 1
+                    write_json(path, manifest)
+                    with self.assertRaisesRegex(PACKAGE.registry.Invalid, key):
+                        PACKAGE.registry.validate(root)
+                    del manifest['summary'][key]
+
     def test_classification_package_contains_resolvable_report_and_rules_without_python(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

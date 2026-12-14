@@ -256,10 +256,15 @@ def validate(root):
     require(all(re.fullmatch('[a-f0-9]{40}', value) for value in heads.values()), '非法仓库 HEAD')
     for code, route in coded_routes.items():
         require(route.get('has_material', False) == (code in material_codes), f'资料状态不一致：{code}')
-    expected = {'repository_count':len(repos),'course_descriptor_count':len(descriptors),'curriculum_record_count':len(record_plans),'curriculum_metadata_plan_count':len(plans),'curriculum_metadata_record_count':len(record_plans),'material_file_count':len(paths),'material_bytes':bytes_total}
+    expected = {'repository_count':len(repos),'course_descriptor_count':len(descriptors),'curriculum_record_count':len(record_plans),'curriculum_metadata_plan_count':len(plans),'curriculum_metadata_record_count':len(record_plans)}
+    # Registry does not own the file inventory. Check legacy totals when supplied.
+    inventory = {'material_file_count': len(paths), 'material_bytes': bytes_total}
+    for key, value in inventory.items():
+        if key in manifest['summary']:
+            require(manifest['summary'][key] == value, f'汇总不一致：{key}')
     for key, value in expected.items():
         require(manifest['summary'].get(key) == value, f'汇总不一致：{key}')
-    return {**expected, 'coded_records':coded, 'uncoded_records':len(pending),'verified_shards':sum(len(s.verified) for s in [ms,ts,fs]),'valid':True}
+    return {**expected, **inventory, 'coded_records':coded, 'uncoded_records':len(pending),'verified_shards':sum(len(s.verified) for s in [ms,ts,fs]),'valid':True}
 
 
 def main():
