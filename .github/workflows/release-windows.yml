@@ -28,6 +28,8 @@ jobs:
         run: cargo run --quiet --locked --manifest-path repository-tui/Cargo.toml -- --check
       - run: cargo build --release --locked --manifest-path repository-tui/Cargo.toml
       - name: Package and verify complete snapshot
+        env:
+          PYTHONIOENCODING: utf-8
         run: python scripts/package-windows.py
       - uses: actions/upload-artifact@v5
         with:
