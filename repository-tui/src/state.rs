@@ -5332,6 +5332,14 @@ fn validate_catalog(manifest: &Value, routes: &Value) -> Result<()> {
             bail!("待资源课程必须有完整课号且无仓库绑定")
         }
     }
+    // Version 1 inventory-only snapshots predate the teaching catalog.
+    if manifest["schema_version"] == 1
+        && manifest.get("curriculum_plans").is_none()
+        && manifest.get("curriculum_records").is_none()
+        && pending.is_empty()
+    {
+        return Ok(());
+    }
     for row in array_at(manifest, "curriculum_records")? {
         let code = string_field(row, "course_code");
         if row["record_kind"] == "schedule" {

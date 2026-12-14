@@ -261,6 +261,19 @@ fn same_new_code_across_plans_has_one_explicit_binding() {
 }
 
 #[test]
+fn catalog_records_are_required_outside_legacy_inventory() {
+    let routes = json!({"course_code_routes":[]});
+    let mut manifest = json!({"schema_version":4,"course_descriptors":[]});
+    assert!(validate_catalog(&manifest, &routes).is_err());
+    manifest["schema_version"] = json!(1);
+    manifest["curriculum_plans"] = json!([]);
+    assert!(validate_catalog(&manifest, &routes).is_err());
+    manifest.as_object_mut().unwrap().remove("curriculum_plans");
+    manifest["course_descriptors"] = json!([{"course_code":"NEW3","resource_status":"pending_resources"}]);
+    assert!(validate_catalog(&manifest, &routes).is_err());
+}
+
+#[test]
 fn calendar_and_unbound_courses_do_not_create_resource_routes() {
     let (_temporary, mut manager) = fixture();
     let calendar = json!({
