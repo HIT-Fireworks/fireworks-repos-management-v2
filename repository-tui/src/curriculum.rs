@@ -777,7 +777,14 @@ pub(crate) fn canonical_course(course: &Value) -> Value {
 fn strip_repository_fields(course: &Value) -> Value {
     let mut value = course.clone();
     if let Some(object) = value.as_object_mut() {
+        if object.get("record_kind").and_then(Value::as_str) == Some("schedule") {
+            object.remove("record_kind");
+            if let Some(code) = object.remove("source_course_code") {
+                object.insert("course_code".into(), code);
+            }
+        }
         for key in [
+            "resource_status",
             "record_id",
             "source_plan",
             "source_plan_file",

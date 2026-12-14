@@ -261,6 +261,48 @@ fn same_new_code_across_plans_has_one_explicit_binding() {
 }
 
 #[test]
+fn calendar_and_unbound_courses_do_not_create_resource_routes() {
+    let (_temporary, mut manager) = fixture();
+    let calendar = json!({
+        "course_code":"22AD00000", "course_name":"考试周", "source_section":"execution-main",
+        "course_category":"其他", "total_hours":"1周", "credit":0, "assessment_method":""
+    });
+    for title in ["考试周", "放假", "机动周", "注册周", "选课周"] {
+        let mut row = calendar.clone();
+        row["course_name"] = json!(title);
+        assert!(is_schedule(&row));
+        row["credit"] = json!(1);
+        assert!(!is_schedule(&row));
+    }
+    let mut session = review(&manager, |snapshot| {
+        snapshot.plans[0].courses.extend([
+            calendar.clone(),
+            json!({"course_code":"NEW3","course_name":"考试周","credit":1}),
+        ]);
+    });
+    session.accept_all().unwrap();
+    manager.assign_course(&mut session, "NEW3", CourseAssignment::PendingResources).unwrap();
+    assert!(manager.pending_course_assignments(&session).unwrap().is_empty());
+    let preview = manager.materialize_curriculum_update(&mut session).unwrap();
+    assert!(preview.create_repositories.is_empty());
+    assert!(preview.archive_repositories.is_empty());
+    assert_eq!(preview.routes["files"], manager.routes["files"]);
+    let descriptors = preview.manifest["course_descriptors"].as_array().unwrap();
+    assert!(!descriptors.iter().any(|d| d["course_code"] == "22AD00000"));
+    let course = descriptors.iter().find(|d| d["course_code"] == "NEW3").unwrap();
+    assert!(is_pending(course) && course.get("repo_id").is_none());
+    let rows = preview.manifest["curriculum_records"].as_array().unwrap();
+    let scheduled = rows.iter().find(|row| row["source_course_code"] == "22AD00000").unwrap();
+    assert_eq!(scheduled["record_kind"], "schedule");
+    assert!(scheduled["course_code"].is_null());
+    assert_eq!(crate::curriculum::canonical_course(scheduled), crate::curriculum::canonical_course(&calendar));
+    let mut routes = preview.routes;
+    validate_catalog(&preview.manifest, &routes).unwrap();
+    routes["course_code_routes"].as_array_mut().unwrap().push(json!({"course_code":"NEW3","repo_id":"COURSE-A"}));
+    assert!(validate_catalog(&preview.manifest, &routes).is_err());
+}
+
+#[test]
 fn bulk_assignments_validate_entire_batch_and_resume_without_file_sharing() {
     let (_temporary, mut manager) = fixture();
     let mut session = review(&manager, |snapshot| {

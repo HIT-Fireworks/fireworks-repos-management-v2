@@ -26,6 +26,7 @@ const CURRICULUM_REVIEW_DIRECTORY: &str = "curriculum-reviews";
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum CourseAssignment {
+    PendingResources,
     Existing { repo_id: String },
     New { title: String },
     NewGroup { repo_id: String, title: String },
@@ -511,6 +512,7 @@ impl Manager {
         self.routes = read_json(&self.routes_path)?;
         validate_state(&self.topology, &self.routes, false)?;
         validate_direct_manifest(&self.manifest)?;
+        validate_catalog(&self.manifest, &self.routes)?;
         validate_resource_layout(&self.manifest, &self.routes)?;
         self.classification_files = if self.manifest.get("classification").is_some() {
             let files = crate::classification::read_support_files(&self.workspace)?;
@@ -819,6 +821,7 @@ impl Manager {
             for course in &plan.courses {
                 let code = normalized_value(course.get("course_code"));
                 if code.is_empty()
+                    || is_schedule(course)
                     || known.contains(&code)
                     || session.assignments.contains_key(&code)
                 {
@@ -904,6 +907,7 @@ impl Manager {
                 bail!("该课程代码不是当前已接受变化中的新增代码：{code}")
             }
             match &assignment {
+                CourseAssignment::PendingResources => {}
                 CourseAssignment::Existing { repo_id } => {
                     safe_repo_id(repo_id)?;
                     if !self.valid_assignment_repository(repo_id) {
@@ -3225,7 +3229,7 @@ impl Manager {
         for plan in &snapshot.plans {
             for course in &plan.courses {
                 let code = normalized_value(course.get("course_code"));
-                if code.is_empty() {
+                if code.is_empty() || is_schedule(course) {
                     continue;
                 }
                 current_codes.insert(code.clone());
@@ -3237,6 +3241,10 @@ impl Manager {
                     continue;
                 }
                 let binding = if let Some(old) = old_descriptor_by_code.get(&code) {
+                    if is_pending(old) {
+                        bindings.insert(code, json!({"resource_status":"pending_resources"}));
+                        continue;
+                    }
                     json!({
                         "physical_repository_id":string_field(old,"physical_repository_id"),
                         "repo_id":string_field(old,"repo_id")
@@ -3339,24 +3347,34 @@ impl Manager {
                         object.insert(key.to_string(), value.clone());
                     }
                 }
-                if code.is_empty() {
+                if is_schedule(course) {
+                    let original = object.insert("course_code".into(), Value::Null);
+                    if let Some(code) = original.filter(|v| !v.is_null()) {
+                        object.insert("source_course_code".into(), code);
+                    }
+                    for key in ["record_kind", "status", "identity_status"] {
+                        object.insert(key.into(), json!("schedule"));
+                    }
+                } else if code.is_empty() {
                     object.insert("status".to_string(), json!("pending-course-code"));
                     object.insert("identity_status".to_string(), json!("uncoded"));
                     pending_uncoded.push(record_id.clone());
                 } else {
                     let binding = bindings.get(&code).context("课程缺少仓库归属")?;
-                    object.insert("repo_id".to_string(), binding["repo_id"].clone());
-                    object.insert("repo_type".to_string(), json!("course"));
-                    object.insert(
-                        "physical_repository_id".to_string(),
-                        binding["physical_repository_id"].clone(),
-                    );
+                    if is_pending(binding) {
+                        object.insert("resource_status".into(), json!("pending_resources"));
+                        object.insert("status".into(), json!("pending-resources"));
+                    } else {
+                        object.insert("repo_id".into(), binding["repo_id"].clone());
+                        object.insert("repo_type".into(), json!("course"));
+                        object.insert("physical_repository_id".into(), binding["physical_repository_id"].clone());
+                        object.insert("attachment_repo_id".into(), binding["repo_id"].clone());
+                        object.insert("status".into(), json!("mapped"));
+                    }
                     object.insert(
                         "descriptor_id".to_string(),
                         json!(format!("course-code:{code}")),
                     );
-                    object.insert("attachment_repo_id".to_string(), binding["repo_id"].clone());
-                    object.insert("status".to_string(), json!("mapped"));
                     object.insert("identity_status".to_string(), json!("coded"));
                     descriptor_records
                         .entry(code)
@@ -3398,7 +3416,10 @@ impl Manager {
             if let Some(name) = names.get(code).filter(|name| !name.is_empty()) {
                 object.insert("course_name".to_string(), json!(name));
             }
-            if let Some(binding) = binding {
+            let pending = binding.is_some_and(is_pending);
+            if pending {
+                object.insert("resource_status".into(), json!("pending_resources"));
+            } else if let Some(binding) = binding {
                 for key in ["physical_repository_id", "repo_id"] {
                     object.insert(
                         key.to_string(),
@@ -3415,7 +3436,7 @@ impl Manager {
                     "record_ids".to_string(),
                     json!(descriptor_records.get(code).cloned().unwrap_or_default()),
                 );
-                object.insert("status".to_string(), json!("mapped-current"));
+                object.insert("status".into(), json!(if pending { "pending-resources" } else { "mapped-current" }));
             } else {
                 let historical_ids = object
                     .get("record_ids")
@@ -3469,6 +3490,9 @@ impl Manager {
                 .get(code)
                 .or_else(|| old_descriptor_by_code.get(code))
                 .context("课程路由缺少历史绑定")?;
+            if is_pending(binding) {
+                continue;
+            }
             let mut route = route_index.remove(code).unwrap_or_else(|| {
                 json!({
                     "course_code":code,
@@ -3613,6 +3637,7 @@ impl Manager {
         assignment: &CourseAssignment,
     ) -> Result<Value> {
         match assignment {
+            CourseAssignment::PendingResources => Ok(json!({"resource_status":"pending_resources"})),
             CourseAssignment::Existing { repo_id } => {
                 if !self.valid_assignment_repository(repo_id) {
                     bail!("所选仓库不是可承载资料的活跃课程仓")
@@ -3693,11 +3718,12 @@ impl Manager {
             .context("topology 缺少 repositories")?;
         for (code, assignment) in assignments {
             let binding = &bindings[code];
-            let repo_id = string_field(binding, "repo_id").to_string();
             let title = match assignment {
+                CourseAssignment::PendingResources => continue,
                 CourseAssignment::New { title } | CourseAssignment::NewGroup { title, .. } => normalize(title),
                 CourseAssignment::Existing { .. } => String::new(),
             };
+            let repo_id = string_field(binding, "repo_id").to_string();
             if let Some(repo) = manifest_repositories
                 .iter_mut()
                 .find(|repo| string_field(repo, "repo_id") == repo_id)
@@ -4113,7 +4139,9 @@ fn validate_repository_preview(preview: &RepositorySyncPreview) -> Result<()> {
     if manifest_repositories != topology_repositories {
         bail!("manifest 与 topology 的仓库成员不一致")
     }
+    validate_catalog(&preview.manifest, &preview.routes)?;
     for descriptor in array_at(&preview.manifest, "course_descriptors")? {
+        if is_pending(descriptor) { continue; }
         let repo_id = string_field(descriptor, "repo_id");
         if repo_id.is_empty() || !topology_repositories.contains(repo_id) {
             bail!("课程描述引用不存在的仓库")
@@ -4612,13 +4640,16 @@ fn repository_course_mapping(manifest: &Value, repo_id: &str) -> Result<BTreeMap
 fn refresh_curriculum_metadata(manifest: &mut Value) -> Result<()> {
     let mut mappings = BTreeMap::<String, BTreeMap<String, String>>::new();
     for descriptor in array_at(manifest, "course_descriptors")? {
+        if is_pending(descriptor) { continue; }
         mappings.entry(string_field(descriptor, "repo_id").to_string()).or_default()
             .insert(string_field(descriptor, "course_code").to_string(), string_field(descriptor, "course_name").to_string());
     }
     let plan_count = array_at(manifest, "curriculum_plans")?.len();
     let record_count = array_at(manifest, "curriculum_records")?.len();
     let descriptor_count = array_at(manifest, "course_descriptors")?.len();
-    let uncoded_count = array_at(manifest, "curriculum_records")?.iter().filter(|record| string_field(record, "course_code").is_empty()).count();
+    let records = array_at(manifest, "curriculum_records")?;
+    let schedule_count = records.iter().filter(|row| row["record_kind"] == "schedule").count();
+    let uncoded_count = records.iter().filter(|row| string_field(row, "course_code").is_empty() && row["record_kind"] != "schedule").count();
     let repositories = manifest.get_mut("repositories").and_then(Value::as_array_mut).context("manifest 缺少仓库")?;
     let mut repository_counts = BTreeMap::<String, usize>::new();
     for repository in repositories.iter_mut() {
@@ -4643,7 +4674,8 @@ fn refresh_curriculum_metadata(manifest: &mut Value) -> Result<()> {
     summary.insert("repository_counts_by_type".to_string(), json!(repository_counts));
     if let Some(source) = object.get_mut("sources").and_then(|sources| sources.get_mut("curriculum")).and_then(Value::as_object_mut) {
         source.remove("plan_version");
-        for (key, count) in [("plan_count",plan_count),("record_count",record_count),("coded_record_count",record_count-uncoded_count),
+        for (key, count) in [("plan_count",plan_count),("record_count",record_count),("coded_record_count",record_count-uncoded_count-schedule_count),
+            ("schedule_record_count",schedule_count),
             ("uncoded_record_count",uncoded_count),("distinct_course_code_count",descriptor_count)] {
             source.insert(key.to_string(), json!(count));
         }
@@ -5230,6 +5262,7 @@ fn manifest_for_routes(before: &Value, topology: &Value, routes: &Value) -> Resu
             for record in records {
                 let code = string_field(record, "course_code");
                 if code.is_empty() { continue; }
+                if is_pending(record) { continue; }
                 let route = bindings.get(code).with_context(|| format!("课程 {code} 缺少直接路由"))?;
                 record["repo_id"] = route["repo_id"].clone();
                 record["physical_repository_id"] = route["physical_repository_id"].clone();
@@ -5266,6 +5299,50 @@ fn manifest_for_routes(before: &Value, topology: &Value, routes: &Value) -> Resu
         crate::classification::strip_generated(&mut manifest);
     }
     Ok(manifest)
+}
+
+fn is_pending(row: &Value) -> bool {
+    row["resource_status"] == "pending_resources"
+}
+
+// A title alone is not a calendar marker: protect homonymous taught courses.
+fn is_schedule(row: &Value) -> bool {
+    let code = row.get("source_course_code").unwrap_or(&row["course_code"]).as_str().unwrap_or("");
+    let hours = string_field(row, "total_hours").trim();
+    matches!(string_field(row, "course_name").trim(),
+        "考试周" | "放假" | "放假周" | "机动周" | "注册周" | "选课周" | "寒假" | "暑假")
+        && (code.is_empty() || code.ends_with("AD00000"))
+        && row["course_category"] == "其他"
+        && row["credit"].as_f64() == Some(0.0)
+        && hours.strip_suffix('周').is_some_and(|n| n.trim().parse::<u32>().is_ok_and(|v| v > 0))
+        && matches!(string_field(row, "source_section"), "execution-main" | "curriculum-main")
+        && string_field(row, "assessment_method").is_empty()
+}
+
+fn validate_catalog(manifest: &Value, routes: &Value) -> Result<()> {
+    let pending: HashSet<_> = array_at(manifest, "course_descriptors")?.iter()
+        .filter(|d| is_pending(d)).map(|d| string_field(d, "course_code")).collect();
+    let has_binding = |row: &Value| ["repo_id", "repo_type", "physical_repository_id", "attachment_repo_id"]
+        .iter().any(|key| row.get(key).is_some());
+    for route in array_at(routes, "course_code_routes")? {
+        if pending.contains(string_field(route, "course_code")) { bail!("待资源课程不能有仓库路由") }
+    }
+    for d in array_at(manifest, "course_descriptors")? {
+        if is_pending(d) && (has_binding(d) || string_field(d, "course_code").is_empty()) {
+            bail!("待资源课程必须有完整课号且无仓库绑定")
+        }
+    }
+    for row in array_at(manifest, "curriculum_records")? {
+        let code = string_field(row, "course_code");
+        if row["record_kind"] == "schedule" {
+            if !is_schedule(row) || !row["course_code"].is_null() || has_binding(row) || row.get("descriptor_id").is_some() {
+                bail!("校历安排不能绑定课程或资料仓")
+            }
+        } else if pending.contains(code) != is_pending(row) || (is_pending(row) && has_binding(row)) {
+            bail!("课程记录与待资源状态不符：{code}")
+        }
+    }
+    Ok(())
 }
 
 fn validate_direct_manifest(manifest: &Value) -> Result<()> {
