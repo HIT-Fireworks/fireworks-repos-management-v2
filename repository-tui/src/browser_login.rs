@@ -599,6 +599,14 @@ fn validate_navigation_url(value: &str) -> Result<Url> {
     bail!("拒绝打开不受信任的学校登录地址")
 }
 
+fn is_campus_jwts(url: &Url) -> bool {
+    url.host_str() == Some("jwts.hit.edu.cn")
+        && matches!(
+            (url.scheme(), url.port_or_known_default()),
+            ("http", Some(80)) | ("https", Some(443))
+        )
+}
+
 fn validate_base_url(value: &str) -> Result<Url> {
     let url = Url::parse(value).context("教务系统地址无效")?;
     if has_url_credentials(&url) || url.query().is_some() || url.fragment().is_some() {
@@ -608,16 +616,10 @@ fn validate_base_url(value: &str) -> Result<Url> {
         return Ok(url);
     }
     let path_is_root = url.path().is_empty() || url.path() == "/";
-    let allowed = match normalized_host(&url).as_deref() {
-        Some("jwts-hit-edu-cn.ivpn.hit.edu.cn") => {
-            url.scheme() == "http" && url.port_or_known_default() == Some(1080)
-        }
-        Some("jwts.hit.edu.cn") => {
-            url.scheme() == "https" && url.port_or_known_default() == Some(443)
-        }
-        _ => false,
-    };
-    if allowed && path_is_root {
+    let ivpn = url.host_str() == Some("jwts-hit-edu-cn.ivpn.hit.edu.cn")
+        && url.scheme() == "http"
+        && url.port_or_known_default() == Some(1080);
+    if path_is_root && (is_campus_jwts(&url) || ivpn) {
         Ok(url)
     } else {
         bail!("只允许连接学校教务系统的受控地址")
@@ -625,7 +627,7 @@ fn validate_base_url(value: &str) -> Result<Url> {
 }
 
 fn authentication_start_url(base: &Url) -> Result<Url> {
-    if is_loopback_url(base) {
+    if is_loopback_url(base) || is_campus_jwts(base) {
         login_cas_url(base)
     } else {
         validate_navigation_url(AUTH_ENTRY_URL)
@@ -652,10 +654,13 @@ fn is_trusted_school_url(url: &Url) -> bool {
     if has_url_credentials(url) {
         return false;
     }
+    if is_campus_jwts(url) {
+        return true;
+    }
     let scheme = url.scheme();
     let port = url.port_or_known_default();
     match normalized_host(url).as_deref() {
-        Some("ids.hit.edu.cn") | Some("ivpn.hit.edu.cn") | Some("jwts.hit.edu.cn") => {
+        Some("ids.hit.edu.cn") | Some("ivpn.hit.edu.cn") => {
             scheme == "https" && port == Some(443)
         }
         Some("ids-hit-edu-cn-s.ivpn.hit.edu.cn") => {
@@ -1061,10 +1066,32 @@ mod tests {
     #[test]
     fn base_and_page_hosts_are_exactly_allowlisted() {
         assert!(validate_base_url(DEFAULT_HIT_BASE_URL).is_ok());
-        assert!(validate_base_url("https://jwts.hit.edu.cn").is_ok());
+        for value in [
+            "http://jwts.hit.edu.cn/loginCAS",
+            "https://jwts.hit.edu.cn/plan",
+            "http://jwts.hit.edu.cn/?query=1",
+            "http://jwts.hit.edu.cn/#section",
+        ] {
+            assert!(validate_base_url(value).is_err(), "{value}");
+        }
         assert!(validate_base_url("http://127.0.0.1:18080/test").is_ok());
-        assert!(validate_base_url("http://evil.jwts.hit.edu.cn").is_err());
-        assert!(validate_base_url("http://jwts.hit.edu.cn.evil.test").is_err());
+        let campus = validate_base_url("http://jwts.hit.edu.cn").unwrap();
+        for value in [
+            "http://evil.jwts.hit.edu.cn",
+            "http://jwts.hit.edu.cn.evil.test",
+            "http://jwts.hit.edu.cn:443",
+            "https://jwts.hit.edu.cn:80",
+            "http://jwts.hit.edu.cn:8080",
+            "https://jwts.hit.edu.cn:8443",
+            "http://ids.hit.edu.cn",
+            "http://ivpn.hit.edu.cn",
+            "http://user@jwts.hit.edu.cn",
+            "ftp://jwts.hit.edu.cn",
+        ] {
+            assert!(validate_base_url(value).is_err(), "{value}");
+            assert!(validate_page_url(value, &campus).is_err(), "{value}");
+            assert!(validate_navigation_url(value).is_err(), "{value}");
+        }
 
         let base = validate_base_url(DEFAULT_HIT_BASE_URL).unwrap();
         assert!(validate_page_url("https://ids.hit.edu.cn/authserver/login", &base).is_ok());
@@ -1113,6 +1140,18 @@ mod tests {
 
     #[test]
     fn refresh_destinations_are_controlled() {
+        for (root, expected) in [
+            ("http://jwts.hit.edu.cn", "http://jwts.hit.edu.cn/loginCAS"),
+            ("http://jwts.hit.edu.cn:80/", "http://jwts.hit.edu.cn/loginCAS"),
+            ("https://jwts.hit.edu.cn", "https://jwts.hit.edu.cn/loginCAS"),
+            ("https://jwts.hit.edu.cn:443/", "https://jwts.hit.edu.cn/loginCAS"),
+        ] {
+            let campus = validate_base_url(root).unwrap();
+            assert_eq!(authentication_start_url(&campus).unwrap().as_str(), expected);
+            assert!(validate_page_url(expected, &campus).is_ok());
+            assert!(validate_page_url("https://ids.hit.edu.cn/authserver/login", &campus).is_ok());
+        }
+
         let production = validate_base_url(DEFAULT_HIT_BASE_URL).unwrap();
         let start = authentication_start_url(&production).unwrap();
         assert_eq!(start.as_str(), AUTH_ENTRY_URL);
