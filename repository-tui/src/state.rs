@@ -2130,12 +2130,14 @@ impl Manager {
                 }
                 if !changed { break; }
             }
-            for path in tree.keys() {
+            for (path, (mode, blob)) in &tree {
                 if moves.iter().any(|item| string_field(item, "source_repo_id") == repo && string_field(item, "source_path") == path) { continue; }
+                let scaffold = repository_infrastructure(path)
+                    || category_placeholder(&self.manifest, path, mode, blob);
                 let target = owners.get(path).cloned()
-                    .or_else(|| (repository_infrastructure(path) && targets.contains(&repo)).then(|| repo.clone()))
+                    .or_else(|| (scaffold && targets.contains(&repo)).then(|| repo.clone()))
                     .or_else(|| (targets.len() == 1).then(|| targets.iter().next().cloned()).flatten())
-                    .or_else(|| repository_infrastructure(path).then(|| targets.iter().next().cloned()).flatten())
+                    .or_else(|| scaffold.then(|| targets.iter().next().cloned()).flatten())
                     .with_context(|| format!("源仓库 {repo} 有未清点文件 {path}，请在拆分路径选择中明确去向后重新预览。"))?;
                 reserve_target_path(path, occupied.entry(target.clone()).or_default())?;
                 moves.push(json!({"source_repo_id":repo,"source_path":path,"target_repo_id":target,"target_path":path,"preserved_unmanaged":true}));
@@ -2165,7 +2167,10 @@ impl Manager {
         run_git(temp.path(), &["init", "--bare"], None, &[])?;
         let (_, tree) = self.frozen_source_tree(repo, temp.path())?;
         let files = array_at(&self.routes, "files")?;
-        Ok(tree.keys().filter(|path| !repository_infrastructure(path))
+        Ok(tree.iter().filter_map(|(path, (mode, blob))| {
+            (!repository_infrastructure(path) && !category_placeholder(&self.manifest, path, mode, blob))
+                .then_some(path)
+        })
             .filter(|path| !files.iter().any(|file| string_field(file, "repo_id") == repo && string_field(file, "path") == path.as_str()))
             .map(|path| LooseFile { internal_path: path.clone(), title: friendly_path(path), size: 0 }).collect())
     }
@@ -4347,6 +4352,18 @@ fn remote_repository_metadata(organization: &str, repo_id: &str, remote: &str) -
     }))
 }
 
+fn checkout_registry(parent: &Path, remote: &str) -> Result<PathBuf> {
+    // The classification digest covers the exact source bytes. Set this before
+    // the initial checkout, only in this disposable clone (including on Windows).
+    run_git(
+        parent,
+        &["clone", "--config", "core.autocrlf=false", "--depth", "1", "--branch", "main", remote, "registry"],
+        None,
+        &[],
+    )?;
+    Ok(parent.join("registry"))
+}
+
 fn sync_registry(plan: &RegistrySyncPlan, operation_id: &str) -> Result<String> {
     let manifest = plan.files.get("repository-manifest.json").context("Registry 预览缺少清单")?;
     crate::classification::validate(manifest, &plan.files, crate::classification::ruleset_digest(manifest)?)?;
@@ -4355,22 +4372,7 @@ fn sync_registry(plan: &RegistrySyncPlan, operation_id: &str) -> Result<String> 
         bail!("课程注册表已经变化，请重新生成预览")
     }
     let temporary = TempDir::new().context("无法创建 Registry 临时目录")?;
-    let work = temporary.path().join("registry");
-    let work_text = work.to_string_lossy().to_string();
-    run_git(
-        temporary.path(),
-        &[
-            "clone",
-            "--depth",
-            "1",
-            "--branch",
-            "main",
-            &plan.remote_url,
-            &work_text,
-        ],
-        None,
-        &[],
-    )?;
+    let work = checkout_registry(temporary.path(), &plan.remote_url)?;
     crate::classification::check_registry_rules(&work, manifest, &plan.files)?;
     for relative in [
         "curriculum/plans",
@@ -4449,22 +4451,7 @@ fn verify_registry(plan: &RegistrySyncPlan, expected_commit: Option<&str>) -> Re
         }
     }
     let temporary = TempDir::new().context("无法创建 Registry 验证目录")?;
-    let work = temporary.path().join("registry");
-    let work_text = work.to_string_lossy().to_string();
-    run_git(
-        temporary.path(),
-        &[
-            "clone",
-            "--depth",
-            "1",
-            "--branch",
-            "main",
-            &plan.remote_url,
-            &work_text,
-        ],
-        None,
-        &[],
-    )?;
+    let work = checkout_registry(temporary.path(), &plan.remote_url)?;
     for (relative, expected) in &plan.files {
         if crate::json_store::canonical_sha256(&work.join(relative))? != canonical_sha256(expected) {
             bail!("课程注册表文件校验失败：{relative}")
@@ -6457,6 +6444,15 @@ mod state_update_tests;
 fn repository_infrastructure(path: &str) -> bool {
     matches!(path, "README.md" | "LICENSE" | "repository.toml" | ".gitattributes" | ".gitignore")
         || path.starts_with(".github/")
+}
+
+fn category_placeholder(manifest: &Value, path: &str, mode: &str, blob: &str) -> bool {
+    const EMPTY_BLOB: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+    let Some((category, ".gitkeep")) = path.split_once('/') else { return false };
+    mode == "100644" && blob == EMPTY_BLOB && manifest
+        .pointer("/policy/resource_layout/categories")
+        .and_then(Value::as_array)
+        .is_some_and(|categories| categories.iter().any(|name| name == category))
 }
 
 fn root_metadata_kind(path: &str) -> Option<&'static str> {

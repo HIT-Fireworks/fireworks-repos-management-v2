@@ -123,6 +123,16 @@ fn fixture() -> (TempDir, Manager, String) {
 }
 
 #[test]
+fn only_empty_category_markers_are_scaffolding() {
+    let manifest = json!({"policy":{"resource_layout":{"categories":["笔记"]}}});
+    let empty = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+    assert!(category_placeholder(&manifest, "笔记/.gitkeep", "100644", empty));
+    assert!(!category_placeholder(&manifest, "笔记/.gitkeep", "100644", "nonempty"));
+    assert!(!category_placeholder(&manifest, "笔记/课程/.gitkeep", "100644", empty));
+    assert!(!category_placeholder(&manifest, "另存/.gitkeep", "100644", empty));
+}
+
+#[test]
 fn native_split_runs_without_python_and_preserves_routes() {
     let (temp, mut manager, source_head) = fixture();
     let options = manager.split_options("COURSE-A").unwrap();
